@@ -7,6 +7,7 @@ Command-line interface for pykarambola.
 """
 
 import argparse
+import os
 import sys
 import numpy as np
 
@@ -15,6 +16,7 @@ from .io_poly import parse_poly_file
 from .io_off import parse_off_file, is_off_file
 from .io_obj import parse_obj_file, is_obj_file
 from .io_glb import parse_glb_file, is_glb_file
+from .io_stl import parse_stl_file, is_stl_file
 from .results import CalcOptions, CALC_FORCED, CANT_CALC, REFERENCE_ORIGIN, REFERENCE_CENTROID
 from .surface import check_surface
 from .minkowski import (
@@ -93,7 +95,7 @@ def main(argv=None):
         prog="pykarambola",
     )
     parser.add_argument("-i", "--input", dest="infile", required=True,
-                        help="Input file (.poly, .off, .obj, .glb, or .gltf)")
+                        help="Input file (.poly, .off, .obj, .glb, .gltf, or .stl)")
     parser.add_argument("-o", "--output", dest="outfolder", default=None,
                         help="Output directory")
     group = parser.add_mutually_exclusive_group(required=True)
@@ -114,6 +116,9 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
 
+    if args.msm_max_l < 0:
+        parser.error(f"--msm-max-l must be >= 0, got {args.msm_max_l}")
+
     co = CalcOptions()
     co.infilename = args.infile
     co.labels_set = args.labels
@@ -122,29 +127,43 @@ def main(argv=None):
     # Set output folder
     if args.outfolder:
         co.outfoldername = args.outfolder
-    elif co.infilename.endswith(".poly"):
-        co.outfoldername = co.infilename[:-5] + "_mink_val"
-    elif co.infilename.endswith(".off"):
-        co.outfoldername = co.infilename[:-4] + "_mink_val"
-    elif co.infilename.endswith(".obj"):
-        co.outfoldername = co.infilename[:-4] + "_mink_val"
-    elif co.infilename.endswith(".glb"):
-        co.outfoldername = co.infilename[:-4] + "_mink_val"
-    elif co.infilename.endswith(".gltf"):
-        co.outfoldername = co.infilename[:-5] + "_mink_val"
     else:
-        print("No output folder can be defined", file=sys.stderr)
-        sys.exit(1)
+        base, ext = os.path.splitext(co.infilename)
+        if ext.lower() in (".poly", ".off", ".obj", ".glb", ".gltf", ".stl"):
+            co.outfoldername = base + "_mink_val"
+        else:
+            print("No output folder can be defined", file=sys.stderr)
+            sys.exit(1)
 
     # Set computes
     if args.compute:
         for w in args.compute:
-            co.set_compute(w, True)
+            try:
+                co.set_compute(w, True)
+            except ValueError as exc:
+                parser.error(str(exc))
     else:
         co.set_default_computes()
 
     for w in args.force:
-        co.set_force(w, True)
+        try:
+            co.set_force(w, True)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    if not co.reference_origin:
+        for mat, sc, vec in (
+            ("w020", "w000", "w010"),
+            ("w120", "w100", "w110"),
+            ("w220", "w200", "w210"),
+            ("w320", "w300", "w310"),
+        ):
+            if co.get_compute(mat):
+                co.set_compute(sc, True)
+                co.set_compute(vec, True)
+            if co.get_force(mat):
+                co.set_force(sc, True)
+                co.set_force(vec, True)
 
     # Parse input
     print(f"Converting file to Minkowski triangulation format ...", end="", flush=True)
@@ -156,6 +175,8 @@ def main(argv=None):
         surface = parse_obj_file(co.infilename, with_labels)
     elif is_glb_file(co.infilename):
         surface = parse_glb_file(co.infilename, with_labels)
+    elif is_stl_file(co.infilename):
+        surface = parse_stl_file(co.infilename, with_labels)
     else:
         surface = parse_poly_file(co.infilename, with_labels)
 
