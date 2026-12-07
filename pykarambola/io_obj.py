@@ -17,7 +17,9 @@ def parse_obj_file(filepath, with_labels=False):
     filepath : str or path-like
         Path to the .obj file.
     with_labels : bool
-        If True, assign integer labels based on usemtl/g group names.
+        If True, assign integer labels based on ``o`` (object), ``g`` (group),
+        and ``usemtl`` (material) directives with precedence ``g`` > ``o`` >
+        ``usemtl`` (``usemtl`` does not overwrite ``o`` or ``g``).
 
     Returns
     -------
@@ -32,37 +34,49 @@ def parse_obj_file(filepath, with_labels=False):
     """
     tri = Triangulation()
 
-    with open(filepath, "r") as f:
+    with open(filepath, "r", encoding="utf-8") as f:
         lines = f.readlines()
 
     vertex_map = {}
     vertex_count = 0
 
     # Label tracking
-    current_label = LABEL_UNASSIGNED
+    current_object = None
+    current_group = None
+    current_mtl = None
     group_label_map = {}
     next_label = 0
 
     for line in lines:
-        line = line.strip()
-        if line == "" or line.startswith("#"):
+        if "#" in line:
+            line = line[:line.index("#")].strip()
+        else:
+            line = line.strip()
+        if not line:
             continue
 
         parts = line.split()
         keyword = parts[0]
 
-        if keyword == "v" and len(parts) >= 4:
+        if keyword == "v":
+            if len(parts) < 4:
+                raise ValueError(
+                    f"Expected at least 3 coordinates for vertex, got {len(parts) - 1}"
+                )
             x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
             vert_id = tri.append_vertex(x, y, z, vertex_count)
             vertex_map[vertex_count] = vert_id
             vertex_count += 1
 
-        elif keyword in ("usemtl", "g") and with_labels:
-            group_name = parts[1] if len(parts) > 1 else ""
-            if group_name not in group_label_map:
-                group_label_map[group_name] = next_label
-                next_label += 1
-            current_label = group_label_map[group_name]
+        elif keyword == "o" and with_labels:
+            current_object = " ".join(parts[1:]) if len(parts) > 1 else ""
+            current_group = None
+
+        elif keyword == "g" and with_labels:
+            current_group = " ".join(parts[1:]) if len(parts) > 1 else ""
+
+        elif keyword == "usemtl" and with_labels:
+            current_mtl = " ".join(parts[1:]) if len(parts) > 1 else ""
 
         elif keyword == "f":
             # Parse face vertex indices, handling v, v/vt, v/vt/vn, v//vn
@@ -71,14 +85,35 @@ def parse_obj_file(filepath, with_labels=False):
                 # Take only the vertex index (before first '/')
                 idx_str = token.split("/")[0]
                 idx = int(idx_str)
+                if idx == 0:
+                    raise ValueError(
+                        "Invalid OBJ vertex index 0 (OBJ indices are 1-based)"
+                    )
                 # OBJ uses 1-based indices; negative indices are relative
-                if idx > 0:
-                    idx -= 1  # convert to 0-based
-                else:
-                    idx = vertex_count + idx  # negative index
+                idx = idx - 1 if idx > 0 else vertex_count + idx
+                if idx < 0 or idx >= vertex_count:
+                    raise ValueError(f"OBJ vertex index out of range: {idx_str}")
                 vertex_ids.append(vertex_map[idx])
 
-            label = current_label if with_labels else LABEL_UNASSIGNED
+            if with_labels:
+                if current_group is not None:
+                    label_key = ("g", current_object, current_group)
+                elif current_object is not None:
+                    label_key = ("o", current_object)
+                elif current_mtl is not None:
+                    label_key = ("usemtl", current_mtl)
+                else:
+                    label_key = None
+
+                if label_key is None:
+                    label = LABEL_UNASSIGNED
+                else:
+                    if label_key not in group_label_map:
+                        group_label_map[label_key] = next_label
+                        next_label += 1
+                    label = group_label_map[label_key]
+            else:
+                label = LABEL_UNASSIGNED
 
             # Fan triangulation
             if len(vertex_ids) > 3:

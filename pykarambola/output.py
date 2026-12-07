@@ -9,11 +9,12 @@ Output writers to produce files matching the C++ karambola format.
 import os
 import math
 import numpy as np
+from . import __version__
 from .results import LABEL_UNASSIGNED
 from .tensor import SymmetricRank4Tensor
 
 
-VERSION = "pykarambola 2.0"
+VERSION = f"pykarambola {__version__}"
 SW = 20  # column width
 
 
@@ -66,7 +67,7 @@ def write_scalar_file(co, w000, w100, w200, w300, append=False):
     os.makedirs(co.outfoldername, exist_ok=True)
     filename = os.path.join(co.outfoldername, "w000_w100_w200_w300")
     mode = "a" if append else "w"
-    with open(filename, mode) as f:
+    with open(filename, mode, encoding="utf-8") as f:
         if not append:
             _print_explanations(f, co.infilename)
             f.write("#\n")
@@ -85,7 +86,7 @@ def write_vector_file(co, w010, w110, w210, w310, append=False):
     os.makedirs(co.outfoldername, exist_ok=True)
     filename = os.path.join(co.outfoldername, "w010_w110_w210_w310")
     mode = "a" if append else "w"
-    with open(filename, mode) as f:
+    with open(filename, mode, encoding="utf-8") as f:
         if not append:
             _print_explanations(f, co.infilename)
             f.write("#\n")
@@ -120,7 +121,7 @@ def write_matrix_file(co, w, append=False):
     os.makedirs(co.outfoldername, exist_ok=True)
     filename = os.path.join(co.outfoldername, name)
     mode = "a" if append else "w"
-    with open(filename, mode) as f:
+    with open(filename, mode, encoding="utf-8") as f:
         if not append:
             _print_explanations(f, co.infilename)
             f.write("#\n")
@@ -157,7 +158,7 @@ def write_eigensystem_file(co, w_eigsys, append=False):
     os.makedirs(co.outfoldername, exist_ok=True)
     filename = os.path.join(co.outfoldername, name)
     mode = "a" if append else "w"
-    with open(filename, mode) as f:
+    with open(filename, mode, encoding="utf-8") as f:
         if not append:
             _print_explanations(f, co.infilename)
             f.write("#\n")
@@ -201,7 +202,7 @@ def write_tensor3_file(co, w):
 
     os.makedirs(co.outfoldername, exist_ok=True)
     filename = os.path.join(co.outfoldername, name)
-    with open(filename, "w") as f:
+    with open(filename, "w", encoding="utf-8") as f:
         f.write(f"#{'#1 label':>{SW-1}}")
         col = 2
         for m in range(3):
@@ -237,7 +238,7 @@ def write_tensor4_file(co, w):
 
     os.makedirs(co.outfoldername, exist_ok=True)
     filename = os.path.join(co.outfoldername, name + "_eigval")
-    with open(filename, "w") as f:
+    with open(filename, "w", encoding="utf-8") as f:
         f.write(f"#{'#1 label':>{SW-1}}")
         for i in range(6):
             f.write(f"{'#' + str(i + 2) + ' ev' + str(i):>{SW}}")
@@ -269,7 +270,7 @@ def write_sphmink_file(co, sphmink, append=False):
     os.makedirs(co.outfoldername, exist_ok=True)
     filename = os.path.join(co.outfoldername, "msm_ql")
     mode = "a" if append else "w"
-    with open(filename, mode) as f:
+    with open(filename, mode, encoding="utf-8") as f:
         n_cols = (next(iter(sphmink.values())).result.max_l + 1) if sphmink else 9
         if not append:
             _print_explanations(f, co.infilename)
@@ -278,7 +279,9 @@ def write_sphmink_file(co, sphmink, append=False):
             for i in range(n_cols):
                 f.write(f"{'#' + str(2 + 2*i) + ' q(' + str(i) + ')':>{SW}}")
                 f.write(f"{'#' + str(3 + 2*i) + ' w(' + str(i) + ')':>{SW}}")
-            kw_col = 2 + 2 * n_cols
+            name_col = 2 + 2 * n_cols
+            kw_col = 3 + 2 * n_cols
+            f.write(f"{'#' + str(name_col) + ' name':>{SW}}")
             f.write(f"{'#' + str(kw_col) + ' Keywords':>{SW}}")
             f.write("\n")
         for label in sorted(sphmink.keys()):
@@ -297,7 +300,7 @@ def write_surface_props_file(co, surf_stat):
     """Write surface_props output file."""
     os.makedirs(co.outfoldername, exist_ok=True)
     filename = os.path.join(co.outfoldername, "surface_props")
-    with open(filename, "w") as f:
+    with open(filename, "w", encoding="utf-8") as f:
         f.write(f"shortest edge = {surf_stat.shortest_edge}\n")
         f.write(f"longest edge  = {surf_stat.longest_edge}\n")
         f.write(f"smallest area = {surf_stat.smallest_area}\n")
