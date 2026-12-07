@@ -1626,3 +1626,59 @@ class TestScalarField:
         )
         assert res_only['w000'] == pytest.approx(res_only64['w000'], rel=1e-12)
 
+    def test_empty_input_validates_compute_center_and_msm_max_l(self):
+        """Issue #180: invalid compute/center/msm_max_l still raise on empty inputs."""
+        empty_field = np.zeros((8, 8, 8), dtype=np.float64)
+        empty_labels = np.zeros((8, 8, 8), dtype=np.int32)
+
+        for fn, args, kw in [
+            (minkowski_tensors_from_scalar_field, (empty_field, 0.5), {'autolabel': True}),
+            (minkowski_tensors_from_label_image, (empty_labels,), {}),
+        ]:
+            with pytest.raises(ValueError, match='Unknown compute preset'):
+                fn(*args, compute='bogus', **kw)
+            with pytest.raises(ValueError, match='requires eigensystems'):
+                fn(*args, compute='all', compute_eigensystems=False, **kw)
+            with pytest.raises(ValueError, match='msm_max_l'):
+                fn(*args, msm_max_l=-1, **kw)
+            with pytest.raises(ValueError, match='Unknown center mode'):
+                fn(*args, center='bogus', **kw)
+            with pytest.raises(ValueError, match=r'center must be a \(3,\) array'):
+                fn(*args, center=(1.0, 2.0), **kw)
+
+    def test_many_components_autolabel_return_meshes(self):
+        """Issue #180: multi-component mesh splitting produces compact, valid per-component meshes."""
+        # 3x3x3 grid of 27 disconnected 2x2x2 cubes
+        vol = np.zeros((20, 20, 20), dtype=np.float64)
+        for iz in range(3):
+            for iy in range(3):
+                for ix in range(3):
+                    z0, y0, x0 = 2 + iz * 6, 2 + iy * 6, 2 + ix * 6
+                    vol[z0:z0 + 2, y0:y0 + 2, x0:x0 + 2] = 1.0
+
+        results, n_obj, meshes = minkowski_tensors_from_scalar_field(
+            vol, level=0.5, autolabel=True, return_count=True, return_meshes=True,
+        )
+        assert n_obj == 27
+        assert sorted(results.keys()) == list(range(1, 28))
+        assert sorted(meshes.keys()) == list(range(1, 28))
+        for comp in range(1, 28):
+            v, f = meshes[comp]
+            assert len(v) > 0 and len(f) > 0
+            assert f.min() == 0 and f.max() == len(v) - 1
+            assert len(np.unique(f)) == len(v)
+            assert results[comp]['w000'] > 0
+
+        # Same check via minkowski_tensors_from_label_image(autolabel=True)
+        lab_res, lab_n, lab_meshes = minkowski_tensors_from_label_image(
+            vol.astype(np.int32), autolabel=True, return_count=True, return_meshes=True,
+        )
+        assert lab_n == 27
+        assert sorted(lab_res.keys()) == list(range(1, 28))
+        assert sorted(lab_meshes.keys()) == list(range(1, 28))
+        for comp in range(1, 28):
+            v, f = lab_meshes[comp]
+            assert f.min() == 0 and f.max() == len(v) - 1
+            assert len(np.unique(f)) == len(v)
+
+

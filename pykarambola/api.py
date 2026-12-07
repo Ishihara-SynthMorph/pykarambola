@@ -156,6 +156,102 @@ def _count_mesh_components(faces):
     return int(np.unique(component_labels).size)
 
 
+def _split_mesh_by_labels(verts, faces, face_labels):
+    """Split a mesh into per-label compact ``(sub_verts, sub_faces)`` dicts.
+
+    Groups faces in a single stable sort pass and remaps vertex indices via
+    ``np.searchsorted`` so work scales as O((V + F) log V) rather than
+    O(K * (V + F)) when a mesh has K labels/components.
+    """
+    face_labels_arr = np.asarray(face_labels, dtype=np.int64)
+    if len(face_labels_arr) == 0:
+        return {}
+    order = np.argsort(face_labels_arr, kind='stable')
+    sorted_labels = face_labels_arr[order]
+    sorted_faces = faces[order]
+    unique_labels, split_starts = np.unique(sorted_labels, return_index=True)
+    split_ends = np.append(split_starts[1:], len(sorted_labels))
+
+    meshes = {}
+    for lab, start, end in zip(unique_labels, split_starts, split_ends):
+        comp_faces_global = sorted_faces[start:end]
+        used_idx = np.unique(comp_faces_global)
+        sub_faces = np.searchsorted(used_idx, comp_faces_global).astype(np.int64)
+        meshes[int(lab)] = (verts[used_idx], sub_faces)
+    return meshes
+
+
+def _resolve_wanted_functionals(compute, compute_eigensystems, msm_max_l):
+    """Validate compute/compute_eigensystems/msm_max_l and return expanded wanted set."""
+    if isinstance(compute, str):
+        if compute == 'standard':
+            wanted = set(_STANDARD)
+        elif compute == 'all':
+            wanted = set(_ALL)
+        else:
+            raise ValueError(f"Unknown compute preset: {compute!r}")
+    else:
+        wanted = set(compute)
+        unknown = wanted - _ALL
+        if unknown:
+            raise ValueError(
+                f"Unknown compute names: {sorted(unknown)}. "
+                f"Valid names: {sorted(_ALL)}"
+            )
+
+    if msm_max_l < 0:
+        raise ValueError(f"msm_max_l must be >= 0, got {msm_max_l}")
+
+    # Guard: beta quantities require eigensystems
+    beta_keys = {name for name in wanted if name.endswith('_beta')}
+    if beta_keys and not compute_eigensystems:
+        if isinstance(compute, str):
+            raise ValueError(
+                f"{sorted(beta_keys)} requires eigensystems. "
+                "Either set compute_eigensystems=True, or pass a list of names "
+                "that excludes beta quantities."
+            )
+        raise ValueError(
+            f"{sorted(beta_keys)} requires eigensystems; "
+            "set compute_eigensystems=True or remove these from compute."
+        )
+
+    # Expand derived-quantity dependencies (auto-promote parent tensors/scalars)
+    for derived, parents in _DERIVED_DEPS.items():
+        if derived in wanted:
+            wanted.update(parents)
+
+    return wanted
+
+
+def _validate_center(center, allow_centroid_voxel=False):
+    """Validate the center argument upfront so empty inputs don't skip validation."""
+    if center is None:
+        return
+    if isinstance(center, str):
+        valid = (
+            ('centroid_mesh', 'reference_centroid', 'centroid_voxel')
+            if allow_centroid_voxel
+            else ('centroid_mesh', 'reference_centroid')
+        )
+        if center in valid:
+            return
+        if center == 'centroid_voxel':
+            raise ValueError(
+                "'centroid_voxel' is not supported here; "
+                "use 'centroid_mesh', 'reference_centroid', a (3,) coordinate array, or None."
+            )
+        raise ValueError(
+            f"Unknown center mode: {center!r}. "
+            f"Valid modes: {valid}, a (3,) coordinate array, or None."
+        )
+    center_arr = np.asarray(center, dtype=np.float64)
+    if center_arr.shape != (3,):
+        raise ValueError(
+            f"center must be a (3,) array, got shape {center_arr.shape}"
+        )
+
+
 def _get_open_and_nonmanifold(surface):
     """Return (open_labels, is_non_manifold) for a finalized Triangulation.
 
@@ -379,60 +475,16 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
     if isinstance(labels, str) and labels == 'auto':
         labels = _label_mesh_components(faces)
 
-    # Determine which functionals to compute
-    if isinstance(compute, str):
-        if compute == 'standard':
-            wanted = set(_STANDARD)
-        elif compute == 'all':
-            wanted = set(_ALL)
-        else:
-            raise ValueError(f"Unknown compute preset: {compute!r}")
-    else:
-        wanted = set(compute)
-        unknown = wanted - _ALL
-        if unknown:
-            raise ValueError(
-                f"Unknown compute names: {sorted(unknown)}. "
-                f"Valid names: {sorted(_ALL)}"
-            )
-
-    if msm_max_l < 0:
-        raise ValueError(f"msm_max_l must be >= 0, got {msm_max_l}")
-
-    # Guard: beta quantities require eigensystems
-    beta_keys = {name for name in wanted if name.endswith('_beta')}
-    if beta_keys and not compute_eigensystems:
-        if isinstance(compute, str):
-            raise ValueError(
-                f"{sorted(beta_keys)} requires eigensystems. "
-                "Either set compute_eigensystems=True, or pass a list of names "
-                "that excludes beta quantities."
-            )
-        raise ValueError(
-            f"{sorted(beta_keys)} requires eigensystems; "
-            "set compute_eigensystems=True or remove these from compute."
-        )
-
-    # Expand derived-quantity dependencies (auto-promote parent tensors/scalars)
-    for derived, parents in _DERIVED_DEPS.items():
-        if derived in wanted:
-            wanted.update(parents)
+    # Determine which functionals to compute and validate center upfront
+    wanted = _resolve_wanted_functionals(compute, compute_eigensystems, msm_max_l)
+    _validate_center(center, allow_centroid_voxel=False)
 
     # --- Special dispatch: centroid_mesh + per_label + labels provided ---
     # Each labeled sub-mesh gets its own center of mass shift before dispatch.
     if isinstance(center, str) and center == 'centroid_mesh' and labels is not None and center_per_label:
-        face_labels_arr = np.asarray(labels, dtype=np.int64)
         per_label_out = {}
         n_objects = 0
-        for lab in sorted(set(int(x) for x in face_labels_arr)):
-            lab_faces_global = faces[face_labels_arr == lab]
-            if len(lab_faces_global) == 0:
-                continue
-            used_idx = np.unique(lab_faces_global)
-            sub_verts = verts[used_idx]
-            remap = np.full(verts.shape[0], -1, dtype=np.int64)
-            remap[used_idx] = np.arange(len(used_idx), dtype=np.int64)
-            sub_faces = remap[lab_faces_global]
+        for lab, (sub_verts, sub_faces) in _split_mesh_by_labels(verts, faces, labels).items():
             centroid, ok = _compute_mesh_centroid(sub_verts, sub_faces)
             if not ok:
                 warnings.warn(
@@ -827,6 +879,9 @@ def minkowski_tensors_from_label_image(
             "Install it with: pip install scikit-image"
         )
 
+    _resolve_wanted_functionals(compute, compute_eigensystems, msm_max_l)
+    _validate_center(center, allow_centroid_voxel=True)
+
     label_image = np.asarray(label_image)
     if not np.issubdtype(label_image.dtype, np.integer):
         warnings.warn(
@@ -918,8 +973,9 @@ def minkowski_tensors_from_label_image(
                          if len(nz_coords) else np.zeros(3))
         else:
             mt_center = center
+        face_labels_arr = _label_mesh_components(faces)
         autolabel_result = minkowski_tensors(
-            verts, faces, labels='auto',
+            verts, faces, labels=face_labels_arr,
             center=mt_center, center_per_label=center_per_label,
             compute=compute, compute_eigensystems=compute_eigensystems,
             return_count=return_count, msm_max_l=msm_max_l,
@@ -930,14 +986,7 @@ def minkowski_tensors_from_label_image(
             results, n_objects_total = autolabel_result
         else:
             results = autolabel_result
-        meshes = {}
-        face_labels_arr = _label_mesh_components(faces)
-        for comp in np.unique(face_labels_arr):
-            comp_faces_global = faces[face_labels_arr == comp]
-            used_idx = np.unique(comp_faces_global)
-            remap = np.full(len(verts), -1, dtype=np.int64)
-            remap[used_idx] = np.arange(len(used_idx), dtype=np.int64)
-            meshes[int(comp)] = (verts[used_idx], remap[comp_faces_global])
+        meshes = _split_mesh_by_labels(verts, faces, face_labels_arr)
         if return_count:
             return results, n_objects_total, meshes
         return results, meshes
@@ -1261,6 +1310,8 @@ def minkowski_tensors_from_scalar_field(
             "'centroid_voxel' is not supported for scalar fields; "
             "use 'centroid_mesh', 'reference_centroid', a (3,) coordinate array, or None."
         )
+    _resolve_wanted_functionals(compute, compute_eigensystems, msm_max_l)
+    _validate_center(center, allow_centroid_voxel=False)
 
     field_arr = np.asarray(field)
     if np.iscomplexobj(field_arr):
@@ -1476,13 +1527,7 @@ def minkowski_tensors_from_scalar_field(
         results = mt_result
 
     if autolabel:
-        meshes = {}
-        for comp in np.unique(face_labels_arr):
-            comp_faces_global = faces[face_labels_arr == comp]
-            used_idx = np.unique(comp_faces_global)
-            remap = np.full(len(verts), -1, dtype=np.int64)
-            remap[used_idx] = np.arange(len(used_idx), dtype=np.int64)
-            meshes[int(comp)] = (verts[used_idx], remap[comp_faces_global])
+        meshes = _split_mesh_by_labels(verts, faces, face_labels_arr)
     else:
         meshes = (verts, faces)
 
