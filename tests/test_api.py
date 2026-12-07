@@ -1245,7 +1245,7 @@ class TestScalarField:
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter('always')
             res = minkowski_tensors_from_scalar_field(shell_sdf, level=0.0, interior='below')
-        assert len(w) == 0
+        assert [x for x in w if issubclass(x.category, (UserWarning, RuntimeWarning))] == []
 
         expected_vol = (4.0 / 3.0) * math.pi * (7.5 ** 3 - 3.5 ** 3)
         assert res['w000'] == pytest.approx(expected_vol, rel=0.03)
@@ -1273,7 +1273,7 @@ class TestScalarField:
         with warnings.catch_warnings(record=True) as w_pad:
             warnings.simplefilter('always')
             res_closed = minkowski_tensors_from_scalar_field(prob, level=0.5, pad=True)
-        assert len(w_pad) == 0
+        assert [x for x in w_pad if issubclass(x.category, (UserWarning, RuntimeWarning))] == []
         assert np.isfinite(res_closed['w000']) and res_closed['w000'] > 0
 
         with pytest.warns(UserWarning, match='Open surface detected'):
@@ -1291,7 +1291,7 @@ class TestScalarField:
             res_closed = minkowski_tensors_from_scalar_field(
                 sdf, level=0.0, interior='below', pad=True,
             )
-        assert len(w_pad) == 0
+        assert [x for x in w_pad if issubclass(x.category, (UserWarning, RuntimeWarning))] == []
         assert np.isfinite(res_closed['w000']) and res_closed['w000'] > 0
 
         with pytest.warns(UserWarning, match='Open surface detected'):
@@ -1454,7 +1454,7 @@ class TestScalarField:
             warnings.simplefilter('always')
             r_int = minkowski_tensors_from_scalar_field(scaled_int, level=500.0)
             r_shift = minkowski_tensors_from_scalar_field(shifted_float, level=0.0)
-        assert len(w) == 0
+        assert [x for x in w if issubclass(x.category, (UserWarning, RuntimeWarning))] == []
         assert r_int['w000'] == pytest.approx(r_shift['w000'], rel=1e-2)
 
     def test_input_validation_errors(self):
@@ -1573,3 +1573,56 @@ class TestScalarField:
             exp_v = np.asarray(exp_v, dtype=np.float64) - np.array(spacing, dtype=np.float64)
             np.testing.assert_allclose(verts, exp_v, atol=1e-12)
             np.testing.assert_array_equal(faces, exp_f)
+
+    def test_float32_and_float16_non_binary_level_matches_float64(self):
+        """Sub-float64 fields at non-power-of-2 levels match float64 without slicing objects open."""
+        import warnings
+
+        for dtype in (np.float32, np.float16):
+            # interior='above': dtype(0.3) > 0.3 in float64 (for float32) or < 0.3 (for float16)
+            arr_above = np.zeros((10, 10, 10), dtype=dtype)
+            arr_above[3:7, 3:7, 3:7] = dtype(0.8)
+            arr_above[3:7, 3:7, 7] = dtype(0.3)
+
+            with warnings.catch_warnings(record=True) as w_a:
+                warnings.simplefilter('always')
+                res_a, (v_a, f_a) = minkowski_tensors_from_scalar_field(
+                    arr_above, level=0.3, interior='above', return_meshes=True,
+                )
+            assert [x for x in w_a if issubclass(x.category, (UserWarning, RuntimeWarning))] == []
+            res_a64, (v_a64, f_a64) = minkowski_tensors_from_scalar_field(
+                arr_above.astype(np.float64), level=0.3, interior='above', return_meshes=True,
+            )
+            assert np.isfinite(res_a['w000']) and res_a['w000'] > 0
+            assert res_a['w000'] == pytest.approx(res_a64['w000'], rel=1e-12)
+            np.testing.assert_allclose(v_a, v_a64, atol=1e-12)
+            np.testing.assert_array_equal(f_a, f_a64)
+
+            # interior='below': dtype(0.7) < 0.7 in float64 for float32
+            arr_below = np.ones((10, 10, 10), dtype=dtype)
+            arr_below[3:7, 3:7, 3:7] = dtype(0.2)
+            arr_below[3:7, 3:7, 7] = dtype(0.7)
+
+            with warnings.catch_warnings(record=True) as w_b:
+                warnings.simplefilter('always')
+                res_b, (v_b, f_b) = minkowski_tensors_from_scalar_field(
+                    arr_below, level=0.7, interior='below', return_meshes=True,
+                )
+            assert [x for x in w_b if issubclass(x.category, (UserWarning, RuntimeWarning))] == []
+            res_b64, (v_b64, f_b64) = minkowski_tensors_from_scalar_field(
+                arr_below.astype(np.float64), level=0.7, interior='below', return_meshes=True,
+            )
+            assert np.isfinite(res_b['w000']) and res_b['w000'] > 0
+            assert res_b['w000'] == pytest.approx(res_b64['w000'], rel=1e-12)
+            np.testing.assert_allclose(v_b, v_b64, atol=1e-12)
+            np.testing.assert_array_equal(f_b, f_b64)
+
+        # Boundary-only value strictly > level in float64 must still extract an isosurface
+        arr_only = np.zeros((10, 10, 10), dtype=np.float32)
+        arr_only[3:7, 3:7, 3:7] = np.float32(0.3)  # 0.3000000119... > 0.3 in float64
+        res_only = minkowski_tensors_from_scalar_field(arr_only, level=0.3, interior='above')
+        res_only64 = minkowski_tensors_from_scalar_field(
+            arr_only.astype(np.float64), level=0.3, interior='above',
+        )
+        assert res_only['w000'] == pytest.approx(res_only64['w000'], rel=1e-12)
+

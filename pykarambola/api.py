@@ -1354,7 +1354,27 @@ def minkowski_tensors_from_scalar_field(
     # Crop to the 1-voxel-dilated bounding box of interior voxels BEFORE
     # float64 conversion, padding, and negation to avoid full-volume copies.
     if not pad_strictly_interior:
-        interior_mask = (field_arr > level) if interior == 'above' else (field_arr < level)
+        # Match float64 comparison semantics without upcasting sub-float64
+        # arrays: under NumPy 2.x (NEP 50), `field_arr > level` casts Python
+        # float `level` down to field_arr.dtype, which can disagree with the
+        # float64 crop passed to marching_cubes (e.g. float32(0.3) > 0.3 in
+        # float64, slicing objects open at an unpadded crop edge).
+        if (
+            np.issubdtype(field_arr.dtype, np.floating)
+            and field_arr.dtype.itemsize < np.dtype(np.float64).itemsize
+        ):
+            with np.errstate(over='ignore'):
+                lvl_cast = field_arr.dtype.type(level)
+            if interior == 'above':
+                interior_mask = (
+                    (field_arr >= lvl_cast) if float(lvl_cast) > level else (field_arr > lvl_cast)
+                )
+            else:
+                interior_mask = (
+                    (field_arr <= lvl_cast) if float(lvl_cast) < level else (field_arr < lvl_cast)
+                )
+        else:
+            interior_mask = (field_arr > level) if interior == 'above' else (field_arr < level)
         z_idx = np.flatnonzero(interior_mask.any(axis=(1, 2)))
         y_idx = np.flatnonzero(interior_mask.any(axis=(0, 2)))
         x_idx = np.flatnonzero(interior_mask.any(axis=(0, 1)))
