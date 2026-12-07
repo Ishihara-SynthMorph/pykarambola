@@ -193,7 +193,7 @@ import pykarambola as pk
 
 # 1. Closed 2D polygon (CCW vertices)
 poly = pk.imt_polygon([[0, 0], [3, 0], [3, 1], [0, 1]])
-print(poly["area"], poly["perimeter"], poly["beta102"], poly["q"][2])
+print(poly["area"], poly["perimeter"], poly["w102_beta"], poly["q"][2])
 
 # 2. 2D grayscale or binary image — (row, col) with spacing=(sy, sx) by default;
 #    pass xy_order=True for papaya2's native (x, y) convention
@@ -208,6 +208,10 @@ psi2_map = pk.minkowski_map(image, threshold=0.5, s=2, boundary=0.0)
 # 5. Periodic or open 2D Voronoi tessellation of a point pattern
 vor = pk.imt_pointpattern(seeds, box=(10.0, 10.0))
 ```
+
+Each IMT function returns `area`, `perimeter`, `isoper` ($4\pi A / P^2$), `w102_beta` ($\beta_1^{0,2} = (1 - q_2)/(1 + q_2)$, matching 3D `w102_beta` and papaya2's `beta102`), complex moments `psi[0..max_s]`, and rotation-invariant magnitudes `q[0..max_s]`.
+
+`minkowski_map()` computes the **spatially resolved Minkowski map** — a 2D complex array storing the local boundary contribution $\psi_s$ in each $2 \times 2$ pixel neighborhood (with $s = 0$ giving local contour length and $s \ge 2$ encoding local $s$-fold boundary orientation and anisotropy). By additivity, summing `minkowski_map(..., s=s)` over the entire image equals `imt_image(...)["psi"][s]`; summing or smoothing over local windows yields spatially resolved orientation and anisotropy fields across a tissue or porous medium.
 
 ## Example notebooks
 

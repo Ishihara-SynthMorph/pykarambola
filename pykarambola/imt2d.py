@@ -76,7 +76,7 @@ bioimage convention ``image[row, col]`` with shape ``(ny, nx)`` and
 so outward normal angles are measured as ``atan2(n_row, n_col)`` (counterclockwise
 in ``(col, row)`` space, i.e. clockwise on screen when row 0 is displayed at the
 top). All rotation-invariant quantities (``area``, ``perimeter``, ``q``,
-``beta102``, ``isoper``) are unaffected by axis orientation; flipping rows
+``w102_beta``, ``isoper``) are unaffected by axis orientation; flipping rows
 complex-conjugates ``psi``.
 
 Pass ``xy_order=True`` for bit-exact coordinate and phase compatibility with
@@ -324,15 +324,15 @@ def _finalize_single_result(area, perimeter, psi):
         q = np.abs(psi) / perimeter
         q[0] = 1.0
         isoper = float(4.0 * np.pi * area / (perimeter * perimeter))
-        beta102 = float((1.0 - q[2]) / (1.0 + q[2])) if max_s >= 2 else float('nan')
+        w102_beta = float((1.0 - q[2]) / (1.0 + q[2])) if max_s >= 2 else float('nan')
     else:
         q = np.full(max_s + 1, np.nan, dtype=np.float64)
         isoper = float('nan')
-        beta102 = float('nan')
+        w102_beta = float('nan')
     return {
         'area': area,
         'perimeter': perimeter,
-        'beta102': beta102,
+        'w102_beta': w102_beta,
         'isoper': isoper,
         'psi': psi,
         'q': q,
@@ -637,7 +637,8 @@ def imt_polygon(vertices, *, max_s=12, ensure_ccw=False):
 
         - ``'area'`` : float — signed polygon area (positive for CCW).
         - ``'perimeter'`` : float — total boundary length :math:`P`.
-        - ``'beta102'`` : float — anisotropy ratio :math:`(1 - q_2)/(1 + q_2)`,
+        - ``'w102_beta'`` : float — anisotropy ratio :math:`\\beta_1^{0,2} = (1 - q_2)/(1 + q_2)`
+          (Papaya2's ``beta102``; named consistently with 3D ``w102_beta``),
           or ``NaN`` if ``perimeter == 0`` or ``max_s < 2``.
         - ``'isoper'`` : float — isoperimetric ratio :math:`4\\pi A / P^2`,
           or ``NaN`` if ``perimeter == 0``.
@@ -723,7 +724,7 @@ def imt_image(
     Returns
     -------
     dict
-        Dictionary with keys ``'area'``, ``'perimeter'``, ``'beta102'``,
+        Dictionary with keys ``'area'``, ``'perimeter'``, ``'w102_beta'``,
         ``'isoper'``, ``'psi'``, ``'q'``. For a scalar ``threshold``,
         ``psi`` has shape ``(max_s + 1,)`` (complex128) and ``q`` has shape
         ``(max_s + 1,)`` (float64). For a 1D ``threshold`` of length ``T``,
@@ -745,7 +746,7 @@ def imt_image(
     n_thr = thresholds.size
     areas = np.empty(n_thr, dtype=np.float64)
     perimeters = np.empty(n_thr, dtype=np.float64)
-    beta102s = np.empty(n_thr, dtype=np.float64)
+    w102_betas = np.empty(n_thr, dtype=np.float64)
     isopers = np.empty(n_thr, dtype=np.float64)
     psis = np.empty((n_thr, max_s + 1), dtype=np.complex128)
     qs = np.empty((n_thr, max_s + 1), dtype=np.float64)
@@ -757,7 +758,7 @@ def imt_image(
         res = _finalize_single_result(area, perimeter, psi)
         areas[i] = res['area']
         perimeters[i] = res['perimeter']
-        beta102s[i] = res['beta102']
+        w102_betas[i] = res['w102_beta']
         isopers[i] = res['isoper']
         psis[i] = res['psi']
         qs[i] = res['q']
@@ -765,7 +766,7 @@ def imt_image(
     return {
         'area': areas,
         'perimeter': perimeters,
-        'beta102': beta102s,
+        'w102_beta': w102_betas,
         'isoper': isopers,
         'psi': psis,
         'q': qs,
@@ -910,7 +911,7 @@ def imt_label_image(
     dict[int, dict]
         Mapping from integer label (or 1-based component ID if
         ``autolabel=True``) to an IMT result dict with keys ``'area'``,
-        ``'perimeter'``, ``'beta102'``, ``'isoper'``, ``'psi'``, ``'q'``.
+        ``'perimeter'``, ``'w102_beta'``, ``'isoper'``, ``'psi'``, ``'q'``.
     """
     max_s = _validate_max_s(max_s)
     dx, dy = _parse_spacing(spacing, xy_order)
@@ -1037,7 +1038,7 @@ def imt_pointpattern(seeds, *, box=None, max_s=12):
 
         - ``'area'`` : (N,) float64 ndarray
         - ``'perimeter'`` : (N,) float64 ndarray
-        - ``'beta102'`` : (N,) float64 ndarray
+        - ``'w102_beta'`` : (N,) float64 ndarray
         - ``'isoper'`` : (N,) float64 ndarray
         - ``'psi'`` : (N, max_s + 1) complex128 ndarray
         - ``'q'`` : (N, max_s + 1) float64 ndarray
@@ -1050,7 +1051,7 @@ def imt_pointpattern(seeds, *, box=None, max_s=12):
     n = pts.shape[0]
     areas = np.full(n, np.nan, dtype=np.float64)
     perimeters = np.full(n, np.nan, dtype=np.float64)
-    beta102s = np.full(n, np.nan, dtype=np.float64)
+    w102_betas = np.full(n, np.nan, dtype=np.float64)
     isopers = np.full(n, np.nan, dtype=np.float64)
     psis = np.full((n, max_s + 1), np.nan + 1j * np.nan, dtype=np.complex128)
     qs = np.full((n, max_s + 1), np.nan, dtype=np.float64)
@@ -1058,7 +1059,7 @@ def imt_pointpattern(seeds, *, box=None, max_s=12):
     result = {
         'area': areas,
         'perimeter': perimeters,
-        'beta102': beta102s,
+        'w102_beta': w102_betas,
         'isoper': isopers,
         'psi': psis,
         'q': qs,
@@ -1157,7 +1158,7 @@ def imt_pointpattern(seeds, *, box=None, max_s=12):
         res_i = _finalize_single_result(area_i, peri_i, psi_i)
         areas[i] = res_i['area']
         perimeters[i] = res_i['perimeter']
-        beta102s[i] = res_i['beta102']
+        w102_betas[i] = res_i['w102_beta']
         isopers[i] = res_i['isoper']
         psis[i] = res_i['psi']
         qs[i] = res_i['q']

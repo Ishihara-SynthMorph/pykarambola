@@ -88,7 +88,7 @@ class TestImtPolygon:
 
     def test_concave_polygon_reference(self):
         res = imt_polygon(self.CONCAVE_VERTS)
-        assert set(res.keys()) == {"area", "perimeter", "beta102", "isoper", "psi", "q"}
+        assert set(res.keys()) == {"area", "perimeter", "w102_beta", "isoper", "psi", "q"}
         assert res["psi"].shape == (13,)
         assert res["psi"].dtype == np.complex128
         assert res["q"].shape == (13,)
@@ -105,7 +105,7 @@ class TestImtPolygon:
             assert res["q"][s] == pytest.approx(expected_q, rel=1e-14, abs=1e-14)
 
         q2 = abs(self.CONCAVE_PSI[2]) / self.CONCAVE_PSI[0].real
-        assert res["beta102"] == pytest.approx((1.0 - q2) / (1.0 + q2), rel=1e-14)
+        assert res["w102_beta"] == pytest.approx((1.0 - q2) / (1.0 + q2), rel=1e-14)
         assert res["isoper"] == pytest.approx(
             4.0 * np.pi * self.CONCAVE_AREA / (self.CONCAVE_PSI[0].real ** 2), rel=1e-14
         )
@@ -152,12 +152,12 @@ class TestImtPolygon:
         res = imt_polygon(rect)
         assert res["area"] == pytest.approx(a * b, rel=1e-15)
         assert res["perimeter"] == pytest.approx(2.0 * (a + b), rel=1e-15)
-        assert res["beta102"] == pytest.approx(min(a, b) / max(a, b), rel=1e-14)
+        assert res["w102_beta"] == pytest.approx(min(a, b) / max(a, b), rel=1e-14)
         assert res["isoper"] == pytest.approx(4.0 * np.pi * a * b / (2.0 * (a + b)) ** 2, rel=1e-14)
 
         sq = np.array([[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]])
         res_sq = imt_polygon(sq)
-        assert res_sq["beta102"] == pytest.approx(1.0, abs=1e-15)
+        assert res_sq["w102_beta"] == pytest.approx(1.0, abs=1e-15)
         assert res_sq["isoper"] == pytest.approx(np.pi / 4.0, rel=1e-15)
         assert res_sq["q"][4] == pytest.approx(1.0, abs=1e-15)
         assert res_sq["q"][2] == pytest.approx(0.0, abs=1e-15)
@@ -211,7 +211,7 @@ class TestImtPolygon:
         assert scaled["perimeter"] == pytest.approx(base["perimeter"] * lam, rel=1e-13)
         assert np.allclose(scaled["psi"], base["psi"] * lam, atol=1e-12)
         assert np.allclose(scaled["q"], base["q"], atol=1e-13)
-        assert scaled["beta102"] == pytest.approx(base["beta102"], rel=1e-13)
+        assert scaled["w102_beta"] == pytest.approx(base["w102_beta"], rel=1e-13)
         assert scaled["isoper"] == pytest.approx(base["isoper"], rel=1e-13)
 
     def test_cw_and_ensure_ccw(self):
@@ -227,18 +227,18 @@ class TestImtPolygon:
         res0 = imt_polygon(self.CONCAVE_VERTS, max_s=0)
         assert res0["psi"].shape == (1,)
         assert res0["q"].shape == (1,)
-        assert np.isnan(res0["beta102"])
+        assert np.isnan(res0["w102_beta"])
 
         res20 = imt_polygon(self.CONCAVE_VERTS, max_s=20)
         assert res20["psi"].shape == (21,)
         assert res20["q"].shape == (21,)
 
-        # Coincident vertices -> perimeter = 0 -> NaN for q, beta102, isoper
+        # Coincident vertices -> perimeter = 0 -> NaN for q, w102_beta, isoper
         deg = imt_polygon([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]])
         assert deg["area"] == 0.0
         assert deg["perimeter"] == 0.0
         assert np.all(np.isnan(deg["q"]))
-        assert np.isnan(deg["beta102"])
+        assert np.isnan(deg["w102_beta"])
         assert np.isnan(deg["isoper"])
 
     def test_validation_errors(self):
@@ -477,7 +477,7 @@ class TestImtImage:
         assert wide["area"] == pytest.approx(tall["area"], rel=1e-14)
         assert wide["psi"][2].real < 0.0
         assert tall["psi"][2].real > 0.0
-        assert wide["beta102"] == pytest.approx(tall["beta102"], rel=1e-14)
+        assert wide["w102_beta"] == pytest.approx(tall["w102_beta"], rel=1e-14)
 
     def test_validation_errors(self):
         img = np.zeros((4, 4))
@@ -539,7 +539,7 @@ class TestImtImage:
         res = imt_image(img, threshold=[], max_s=6)
         assert res["area"].shape == (0,)
         assert res["perimeter"].shape == (0,)
-        assert res["beta102"].shape == (0,)
+        assert res["w102_beta"].shape == (0,)
         assert res["isoper"].shape == (0,)
         assert res["psi"].shape == (0, 7)
         assert res["q"].shape == (0, 7)
@@ -808,7 +808,7 @@ class TestImtPointPattern:
         assert res["q"].shape == (16, 13)
         assert np.allclose(res["area"], 1.0, atol=1e-13)
         assert np.allclose(res["perimeter"], 4.0, atol=1e-13)
-        assert np.allclose(res["beta102"], 1.0, atol=1e-13)
+        assert np.allclose(res["w102_beta"], 1.0, atol=1e-13)
         assert np.allclose(res["isoper"], np.pi / 4.0, atol=1e-13)
         assert np.allclose(res["q"][:, 4], 1.0, atol=1e-13)
         assert np.allclose(res["q"][:, 2], 0.0, atol=1e-13)
@@ -817,7 +817,7 @@ class TestImtPointPattern:
         res_1 = imt_pointpattern([[0.3, 0.7]], box=[2.0, 5.0])
         assert res_1["area"][0] == pytest.approx(10.0, rel=1e-14)
         assert res_1["perimeter"][0] == pytest.approx(14.0, rel=1e-14)
-        assert res_1["beta102"][0] == pytest.approx(2.0 / 5.0, rel=1e-14)
+        assert res_1["w102_beta"][0] == pytest.approx(2.0 / 5.0, rel=1e-14)
         assert res_1["isoper"][0] == pytest.approx(4.0 * np.pi * 10.0 / 196.0, rel=1e-14)
 
         # Length-1 box array
@@ -876,7 +876,7 @@ class TestImtPointPattern:
 
         assert np.all(np.isnan(res["area"][~is_interior]))
         assert np.all(np.isnan(res["perimeter"][~is_interior]))
-        assert np.all(np.isnan(res["beta102"][~is_interior]))
+        assert np.all(np.isnan(res["w102_beta"][~is_interior]))
         assert np.all(np.isnan(res["isoper"][~is_interior]))
         assert np.all(np.isnan(res["psi"][~is_interior]))
         assert np.all(np.isnan(res["q"][~is_interior]))
@@ -980,7 +980,7 @@ class Test2D3DCrossCheck:
         xy_block = (3.0 / height) * res_3d["w102"][:2, :2]
         assert np.allclose(xy_block, expected_2d_w102, rtol=1e-13, atol=1e-13)
 
-        # Eigenvalue ratio of xy_block equals 2D beta102
+        # Eigenvalue ratio of xy_block equals 2D w102_beta
         eigvals = np.linalg.eigvalsh(xy_block)
-        assert eigvals[0] / eigvals[1] == pytest.approx(res_2d["beta102"], rel=1e-13)
+        assert eigvals[0] / eigvals[1] == pytest.approx(res_2d["w102_beta"], rel=1e-13)
 
