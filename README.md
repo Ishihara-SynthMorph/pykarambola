@@ -50,7 +50,7 @@ Compared to the original C++ karambola, this Python port adds:
 - [SciPy](https://scipy.org/)
 
 **Optional:**
-- [Cython](https://cython.org/) ≥ 3.0 — compiled C acceleration (`pip install "pykarambola[accel]"`)
+- [Cython](https://cython.org/) ≥ 3.0 — compiled C acceleration (prebuilt wheels include the extension; source installs compile it automatically when a C compiler is available; `pip install "pykarambola[accel]"` remains accepted as a no-op compatibility extra)
 - [scikit-image](https://scikit-image.org/) — label-image API (`pip install "pykarambola[notebooks]"`)
 - [trimesh](https://trimesh.org/) — GLB/glTF file support (`pip install "pykarambola[glb]"`)
 - [numpy-stl](https://github.com/WoLpH/numpy-stl) — STL file support (`pip install "pykarambola[stl]"`)
@@ -61,7 +61,7 @@ Compared to the original C++ karambola, this Python port adds:
 pip install pykarambola
 ```
 
-For optional Cython acceleration:
+Prebuilt wheels include the compiled Cython acceleration extension (`pykarambola._accel`); when installing from source, `pip install pykarambola` compiles it automatically if a C compiler is available (falling back to pure Python otherwise). For backwards compatibility, `[accel]` remains accepted as a no-op extra:
 
 ```bash
 pip install "pykarambola[accel]"
@@ -85,10 +85,16 @@ GLB/glTF support requires [trimesh](https://trimesh.org/):
 pip install "pykarambola[glb]"
 ```
 
+STL support requires [numpy-stl](https://github.com/WoLpH/numpy-stl):
+
+```bash
+pip install "pykarambola[stl]"
+```
+
 You can combine extras in a single install:
 
 ```bash
-pip install "pykarambola[dev,notebooks,accel]"
+pip install "pykarambola[dev,glb,stl,notebooks]"
 ```
 
 ## High-level API
@@ -194,7 +200,7 @@ print(result[1]["w000"])
 
 ## File I/O
 
-pykarambola can read four mesh formats. The parsers return a `Triangulation` object that can be passed directly to `minkowski_tensors()`.
+pykarambola can read five mesh formats. The parsers return a `Triangulation` object that can be passed directly to `minkowski_tensors()`.
 
 ```python
 surface = pk.parse_poly_file("my_surface.poly")   # karambola native
@@ -216,12 +222,13 @@ result = pk.minkowski_tensors(surface)
 
 ## Command-line interface
 
-```
-python -m pykarambola [options] <surface_file>
+```bash
+pykarambola -i <surface_file> --nolabels [options]
+# or: python -m pykarambola -i <surface_file> --labels [options]
 ```
 
-Supported input formats: `.poly`, `.off`, `.obj`, `.glb`, `.stl`.
-Run `python -m pykarambola --help` for the full list of options.
+Supported input formats: `.poly`, `.off`, `.obj`, `.glb`/`.gltf`, `.stl`.
+Run `pykarambola --help` (or `python -m pykarambola --help`) for the full list of options.
 
 ## Computed quantities
 
@@ -252,12 +259,13 @@ All quantities below are returned by `compute='standard'` unless noted `(compute
 | `w202` | rank-2 tensor | Minkowski tensor (curvature, normal-normal) |
 | `w103` | rank-3 tensor | Higher-order tensor (`compute='all'`) |
 | `w104` | rank-4 tensor | Higher-order tensor (`compute='all'`) |
+| `w104_eigvals` | array (6 eigenvalues) | Eigenvalues of the `w104` Voigt matrix (`compute='all'`) |
 | `msm_ql`, `msm_wl` | arrays | Minkowski structure metrics (spherical, `compute='all'`) |
 | `{name}_beta` | scalar | Anisotropy index: min\|λ\| / max\|λ\| for each rank-2 tensor (`compute='all'`) |
 | `{name}_trace` | scalar | Trace of each rank-2 tensor matrix (`compute='all'`) |
 | `{name}_trace_ratio` | scalar | Trace divided by corresponding Minkowski scalar, e.g. `Tr(w020)/w000` (wX20 family only; `compute='all'`) |
 
-Rank-2 tensors additionally yield `{name}_eigvals` and `{name}_eigvecs` entries.
+For rank-2 tensors, `{name}_eigvals` (sorted by ascending magnitude $|\lambda_1| \le |\lambda_2| \le |\lambda_3|$) and `{name}_eigvecs` (eigenvectors as columns) are computed by default under `compute='standard'` (and `compute='all'`) when `compute_eigensystems=True`.
 
 ## FAQ
 
