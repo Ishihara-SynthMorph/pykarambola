@@ -589,3 +589,114 @@ class TestPadParameter:
         vol[0:5, 0:5, 0:5] = 1
         with pytest.warns(UserWarning, match="[Oo]pen surface"):
             minkowski_tensors_from_label_image(vol, pad=False)
+
+
+class TestCheckSurfaceFixes:
+    """PR #186: check_surface zero-area warning, open flipped normals, open pinch detection."""
+
+    def test_all_zero_area_mesh_prints_warning(self, capsys):
+        from pykarambola.surface import check_surface
+        from pykarambola.results import CalcOptions
+
+        verts = np.array([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+        ], dtype=np.float64)
+        faces = np.array([[0, 1, 2]], dtype=np.int64)
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            surf = Triangulation.from_arrays(verts, faces)
+        co = CalcOptions()
+        stats = check_surface(co, surf)
+        assert stats.largest_area == 0.0
+        captured = capsys.readouterr()
+        assert "WARNING: there is something wrong with the area of your facets!" in captured.out
+
+    def test_open_surface_flipped_normal_raises(self):
+        from pykarambola.surface import check_surface
+        from pykarambola.results import CalcOptions
+
+        # Two triangles forming a quad on an open surface, but tri 1 has flipped winding
+        verts = np.array([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ], dtype=np.float64)
+        faces = np.array([
+            [0, 1, 2],
+            [0, 1, 3],  # same edge direction (0->1) as tri 0 -> flipped normal!
+        ], dtype=np.int64)
+        surf = Triangulation.from_arrays(verts, faces)
+        co = CalcOptions()
+        with pytest.raises(RuntimeError, match="your normals are messed up!!"):
+            check_surface(co, surf)
+
+    @pytest.mark.parametrize("use_accel", [False, True])
+    def test_open_surface_pinch_raises_while_clean_open_fan_passes(self, use_accel):
+        from pykarambola.surface import check_surface
+        from pykarambola.results import CalcOptions
+
+        if use_accel:
+            pytest.importorskip("pykarambola._accel")
+
+        def _make(v, f):
+            return _make_accel(v, f) if use_accel else _make_python(v, f)
+
+        # Clean single open fan (ordered with middle triangle first so both fwd and bwd walk are needed)
+        clean_verts = np.array([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+        ], dtype=np.float64)
+        clean_faces = np.array([
+            [0, 2, 3],  # middle triangle in tris[0] for vertex 0
+            [0, 1, 2],
+            [0, 3, 4],
+        ], dtype=np.int64)
+        clean_surf = _make(clean_verts, clean_faces)
+        check_surface(CalcOptions(), clean_surf)
+
+        # Also clean open box passes check_surface
+        ob_v, ob_f = _open_box_mesh()
+        check_surface(CalcOptions(), _make(ob_v, ob_f))
+
+        # Pinched vertex with two open fans sharing vertex 0
+        pinch_verts = np.array([
+            [0.0, 0.0, 0.0],   # 0 — pinched vertex
+            [1.0, 0.0, 0.0],   # 1
+            [1.0, 1.0, 0.0],   # 2
+            [0.0, 1.0, 0.0],   # 3
+            [-1.0, 0.0, 0.0],  # 4
+            [-1.0, -1.0, 0.0], # 5
+            [0.0, -1.0, 0.0],  # 6
+        ], dtype=np.float64)
+        pinch_faces = np.array([
+            [0, 1, 2], [0, 2, 3],  # open fan 1
+            [0, 4, 5], [0, 5, 6],  # open fan 2
+        ], dtype=np.int64)
+        pinch_surf = _make(pinch_verts, pinch_faces)
+        with pytest.raises(RuntimeError, match="more than one objects at vertex"):
+            check_surface(CalcOptions(), pinch_surf)
+
+        # Pinched vertex with one closed fan + one open fan sharing vertex 0
+        mixed_verts = np.array([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.5, 0.0, 1.5],
+            [-0.5, 0.0, 1.5],
+        ], dtype=np.float64)
+        mixed_faces = np.array([
+            [0, 1, 2], [0, 2, 3], [0, 3, 1],  # closed fan
+            [0, 4, 5], [0, 5, 6],             # open fan
+        ], dtype=np.int64)
+        mixed_surf = _make(mixed_verts, mixed_faces)
+        with pytest.raises(RuntimeError, match="more than one objects at vertex"):
+            check_surface(CalcOptions(), mixed_surf)
+
