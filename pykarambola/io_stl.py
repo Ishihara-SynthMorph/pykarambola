@@ -9,7 +9,7 @@ Parser for .stl file format (ASCII and binary STereoLithography).
 from .triangulation import Triangulation, LABEL_UNASSIGNED
 
 
-def parse_stl_file(filepath):
+def parse_stl_file(filepath, with_labels=False):
     """Parse an ASCII or binary STL file and return a Triangulation.
 
     Requires the ``numpy-stl`` package (``pip install "pykarambola[stl]"``).
@@ -21,6 +21,9 @@ def parse_stl_file(filepath):
     ----------
     filepath : str or path-like
         Path to the .stl file.
+    with_labels : bool, optional
+        Accepted for parser API consistency. STL files carry no per-face
+        labels, so all faces remain ``LABEL_UNASSIGNED``.
 
     Returns
     -------
@@ -30,6 +33,8 @@ def parse_stl_file(filepath):
     ------
     ImportError
         If ``numpy-stl`` is not installed.
+    FileNotFoundError
+        If ``filepath`` does not exist.
     ValueError
         If the file is malformed or cannot be parsed.
 
@@ -50,6 +55,8 @@ def parse_stl_file(filepath):
 
     try:
         data = stl_mesh.Mesh.from_file(str(filepath))
+    except FileNotFoundError:
+        raise
     except Exception as exc:
         raise ValueError(f"Failed to parse STL file '{filepath}': {exc}") from exc
 

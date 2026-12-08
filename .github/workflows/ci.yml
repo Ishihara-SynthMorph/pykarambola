@@ -12,7 +12,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-14, windows-latest]
-        python-version: ["3.9", "3.11", "3.13"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v7
@@ -23,7 +23,13 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: pip install ".[dev]"
+        env:
+          PYKARAMBOLA_REQUIRE_ACCEL: "1"
+        run: pip install ".[dev,glb,stl]"
+
+      - name: Verify optional test dependencies and Cython accelerator
+        working-directory: ${{ runner.temp }}
+        run: python -c "import pykarambola._accel, trimesh, stl; print('All optional modules available')"
 
       - name: Run tests
         run: pytest tests/
