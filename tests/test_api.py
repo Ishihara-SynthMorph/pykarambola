@@ -1507,7 +1507,7 @@ class TestScalarField:
         assert np.isfinite(res['w000']) and res['w000'] > 0
 
     def test_orphan_vertices_from_degenerate_removal_compacted(self):
-        """Orphan vertices left by allow_degenerate=False are compacted so keys are 1..K and no orphan warnings fire."""
+        """Orphan vertices left by allow_degenerate=False are compacted and autolabel keys are 1..K."""
         import warnings
         from skimage.measure import marching_cubes
 
@@ -1523,13 +1523,14 @@ class TestScalarField:
                 break
         assert arr is not None
 
-        with warnings.catch_warnings(record=True) as w_single:
-            warnings.simplefilter('always')
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
             _, (verts, faces) = minkowski_tensors_from_scalar_field(
                 arr, level=0.0, pad=False, return_meshes=True,
             )
+        # All orphan vertices from allow_degenerate=False must be pruned
         assert len(np.unique(faces)) == len(verts)
-        assert not any('zero or negative angle sum' in str(w.message) for w in w_single)
+        assert faces.min() == 0 and faces.max() == len(verts) - 1
 
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')

@@ -52,7 +52,7 @@ Compared to the original C++ karambola, this Python port adds:
 
 **Optional:**
 - [Cython](https://cython.org/) ≥ 3.0 — compiled C acceleration (prebuilt wheels include the extension; source installs compile it automatically when a C compiler is available; `pip install "pykarambola[accel]"` remains accepted as a no-op compatibility extra)
-- [scikit-image](https://scikit-image.org/) — label-image API (`pip install "pykarambola[notebooks]"`)
+- [scikit-image](https://scikit-image.org/) — label-image and scalar-field APIs (`pip install "pykarambola[notebooks]"`)
 - [trimesh](https://trimesh.org/) — GLB/glTF file support (`pip install "pykarambola[glb]"`)
 - [numpy-stl](https://github.com/WoLpH/numpy-stl) — STL file support (`pip install "pykarambola[stl]"`)
 
