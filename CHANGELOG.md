@@ -9,6 +9,10 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+---
+
+## [0.7.1] - 2026-12-07
+
 ### Added
 - Console script entry point `pykarambola` (`[project.scripts]`) alongside `python -m pykarambola`. (#189)
 - `.stl` mesh input support and case-insensitive file extension handling in the CLI. (#188)
@@ -162,7 +166,8 @@ Initial Python port of [karambola](https://github.com/morphometry/karambola).
 
 ---
 
-[Unreleased]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.5.1...v0.6.0
