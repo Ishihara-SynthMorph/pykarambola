@@ -25,19 +25,20 @@ It covers everything from setting up your environment to releasing a new version
 ```bash
 git clone https://github.com/Ishihara-SynthMorph/pykarambola.git
 cd pykarambola
-pip install -e ".[dev]"
+pip install -e ".[dev,glb,stl]"
 ```
 
 The `-e` flag ("editable") means Python loads the package directly from your working directory,
 so changes you make to `.py` files are immediately reflected without reinstalling.
 
-`[dev]` installs the optional dependencies needed for tests: `pytest` and `scikit-image`.
+`[dev,glb,stl]` installs the optional dependencies needed for the full test suite: `pytest`,
+`scikit-image`, `trimesh` (GLB support), and `numpy-stl` (STL support).
 
-To also enable GLB file support and Cython acceleration:
-
-```bash
-pip install -e ".[dev,glb,accel]"
-```
+The Cython acceleration extension (`pykarambola._accel`) is compiled automatically from source
+during `pip install` via PEP 517 `[build-system]` when a C compiler is available (falling back
+to pure Python otherwise). `[accel]` remains accepted as an empty backwards-compatibility extra.
+Note: if you edit `pykarambola/_accel.pyx`, re-run `pip install -e ".[dev,glb,stl]"` to rebuild
+the compiled extension.
 
 **Verify the installation:**
 
@@ -52,6 +53,8 @@ pytest tests/
 
 ```
 pykarambola/
+├── __main__.py       ← entry point for `python -m pykarambola`
+├── _accel.pyx        ← Cython acceleration extension (compiled automatically when a C compiler is available)
 ├── api.py            ← high-level public API (minkowski_tensors, minkowski_tensors_from_label_image)
 ├── minkowski.py      ← all calculate_w* compute functions
 ├── triangulation.py  ← Triangulation data structure and precomputed geometry
@@ -73,17 +76,20 @@ tests/
 ├── test_api.py           ← tests for the high-level API
 ├── test_box.py           ← numerical accuracy tests against known box geometry
 ├── test_readers.py       ← file format parser tests
+├── test_cli.py           ← CLI flags, output writers, and __main__ tests
 ├── test_accel.py         ← Cython acceleration vs. Python fallback
+├── test_core_fixes.py    ← core geometry, bounds, fold, and multi-label tests
 ├── test_mesh_quality.py  ← behavior on meshes with known quality issues
 ├── test_nonconvex.py     ← non-convex mesh handling and degenerate triangles
 ├── test_wigner3j.py      ← Wigner 3j coefficient implementation
-├── fixtures/             ← test mesh files (.poly, .off, .obj)
+├── fixtures/             ← test mesh files (.poly, .off, .obj, .glb, .stl)
 └── notebooks/            ← Jupyter notebooks used in development / validation
 
 .github/workflows/
-├── ci.yml             ← runs pytest on every push and PR (ubuntu, macOS, Windows × Python 3.9/3.11/3.13)
+├── ci.yml             ← runs pytest on every push and PR across Ubuntu, macOS, Windows × Python 3.9–3.13, plus Slack CI failure notifications
+├── publish.yml        ← builds sdist + wheels via cibuildwheel and publishes to PyPI on v* tags
 ├── add-to-project.yml ← automatically adds new issues to the project board
-└── slack-notify.yml   ← Slack notifications for merges and CI failures
+└── slack-notify.yml   ← Slack notifications when PRs merge into main
 ```
 
 **Principle:** `api.py` is the only file that users should import from.
@@ -202,13 +208,12 @@ This is intentional — it signals to users that the API is still being finalize
 ### Our version roadmap
 
 ```
-0.3.0  M1 — first PyPI release       (released)
-0.4.0  ...                            (released)
-0.5.0  current                        (released)
- ...
+0.3.0        M1 — first PyPI release    (released)
+0.4.0–0.6.1  feature & citation updates (released)
+0.7.0        current                    (released)
 ```
 
-Future version bumps will be driven by M2/M3 milestones.
+Future version bumps follow Semantic Versioning as new features and fixes land.
 
 ### How to bump the version
 
@@ -216,7 +221,7 @@ The version lives in exactly one place: `pyproject.toml`.
 
 ```toml
 [project]
-version = "0.5.0"   ← change this
+version = "0.7.0"   ← change this
 ```
 
 `pykarambola.__version__` reads it automatically at runtime via `importlib.metadata`,
@@ -228,14 +233,14 @@ The bump itself should be its own commit:
 ```bash
 # edit pyproject.toml, then:
 git add pyproject.toml
-git commit -m "Bump version to 0.6.0"
+git commit -m "Bump version to 0.8.0"
 ```
 
 Then tag the commit on `main` after merging:
 
 ```bash
-git tag v0.6.0
-git push origin v0.6.0
+git tag v0.8.0
+git push origin v0.8.0
 ```
 
 The tag creates a permanent reference to that state of the code and is visible on the
@@ -325,7 +330,7 @@ pytest -s tests/test_api.py
 ```
 
 GitHub Actions runs the full test matrix automatically on every push and PR
-(Ubuntu, macOS, Windows × Python 3.9, 3.11, 3.13).
+(Ubuntu, macOS, Windows × Python 3.9–3.13).
 The required status check is `ci-success`; a PR cannot be merged until it passes.
 Running `pytest tests/` locally before pushing is still good practice — it gives you
 faster feedback than waiting for CI.
@@ -342,7 +347,8 @@ def test_get_ref_vec_flat_surface():
     verts = ...
     faces = ...
     result = pk.minkowski_tensors(verts, faces)  # should not raise
-    assert np.isfinite(result["w000"])
+    assert np.isnan(result["w000"])
+    assert np.isfinite(result["w100"])
 ```
 
 ---
@@ -363,5 +369,8 @@ def test_get_ref_vec_flat_surface():
    git push origin vX.Y.Z
    ```
 
-7. The PyPI publish workflow triggers automatically when a tag matching `v*` is pushed
-   to `main`. Verify the release appeared on PyPI and on the GitHub releases page.
+7. Pushing a tag matching `v*` triggers `.github/workflows/publish.yml`, which builds
+   the `sdist` and multi-platform wheels via `cibuildwheel` (with Cython `_accel`
+   compiled) and publishes them to PyPI via PyPI Trusted Publishing. Verify the
+   workflow succeeds and the release appears on PyPI (and create the GitHub Release
+   from the tag if desired).

@@ -50,6 +50,7 @@ class Triangulation:
         tri = cls()
         tri._verts = np.asarray(verts, dtype=np.float64).copy()
         tri._faces = np.asarray(faces, dtype=np.int64).copy()
+        tri._validate_faces()
         F = len(tri._faces)
         if labels is not None:
             tri._labels = np.asarray(labels, dtype=np.int64).copy()
@@ -79,14 +80,83 @@ class Triangulation:
         self._vt_indices = None      # (3F,) int64 CSR data (accel mode)
         self._neighbours = None      # (F, 3) int64
 
-        # Precomputed geometry
-        self._normals = None         # (F, 3) float64
-        self._areas = None           # (F,)   float64
-        self._coms = None            # (F, 3) float64
-        self._edge_lengths = None    # (F, 3) float64
-        self._dihedral_angles = None # (F, 3) float64
+        # Precomputed geometry caches
+        self._normals_cache = None           # (F, 3) float64
+        self._areas_cache = None             # (F,)   float64
+        self._coms_cache = None              # (F, 3) float64
+        self._edge_lengths_cache = None      # (F, 3) float64
+        self._dihedral_angles_cache = None   # (F, 3) float64
+        self._vertex_angles_cache = None     # (F, 3) float64
+        self._vertex_angle_sums_cache = None # (V,)   float64
 
         self._finalized = False
+
+    def _ensure_precomputed(self):
+        if not self._finalized and self._verts is not None and self._neighbours is not None:
+            self._precompute()
+
+    @property
+    def _normals(self):
+        self._ensure_precomputed()
+        return self._normals_cache
+
+    @_normals.setter
+    def _normals(self, value):
+        self._normals_cache = value
+
+    @property
+    def _areas(self):
+        self._ensure_precomputed()
+        return self._areas_cache
+
+    @_areas.setter
+    def _areas(self, value):
+        self._areas_cache = value
+
+    @property
+    def _coms(self):
+        self._ensure_precomputed()
+        return self._coms_cache
+
+    @_coms.setter
+    def _coms(self, value):
+        self._coms_cache = value
+
+    @property
+    def _edge_lengths(self):
+        self._ensure_precomputed()
+        return self._edge_lengths_cache
+
+    @_edge_lengths.setter
+    def _edge_lengths(self, value):
+        self._edge_lengths_cache = value
+
+    @property
+    def _dihedral_angles(self):
+        self._ensure_precomputed()
+        return self._dihedral_angles_cache
+
+    @_dihedral_angles.setter
+    def _dihedral_angles(self, value):
+        self._dihedral_angles_cache = value
+
+    @property
+    def _vertex_angles(self):
+        self._ensure_precomputed()
+        return self._vertex_angles_cache
+
+    @_vertex_angles.setter
+    def _vertex_angles(self, value):
+        self._vertex_angles_cache = value
+
+    @property
+    def _vertex_angle_sums(self):
+        self._ensure_precomputed()
+        return self._vertex_angle_sums_cache
+
+    @_vertex_angle_sums.setter
+    def _vertex_angle_sums(self, value):
+        self._vertex_angle_sums_cache = value
 
     # ------------------------------------------------------------------
     # Append-based construction (used by poly file parser)
@@ -124,12 +194,35 @@ class Triangulation:
                 self._faces = np.empty((0, 3), dtype=np.int64)
             self._labels = np.array(self._labels_list, dtype=np.int64)
 
+    def _validate_faces(self):
+        """Validate vertex/face array shapes and face index bounds."""
+        if self._verts.ndim != 2 or self._verts.shape[1] != 3:
+            raise ValueError(
+                f"verts must have shape (V, 3), got {self._verts.shape}"
+            )
+        if self._faces.ndim != 2 or self._faces.shape[1] != 3:
+            raise ValueError(
+                f"faces must have shape (F, 3), got {self._faces.shape}"
+            )
+        if len(self._faces) > 0:
+            V = len(self._verts)
+            if V == 0:
+                raise ValueError("faces is non-empty but verts has 0 vertices")
+            f_min = int(self._faces.min())
+            f_max = int(self._faces.max())
+            if f_min < 0 or f_max >= V:
+                raise ValueError(
+                    f"Face vertex index out of range [0, {V}): "
+                    f"min={f_min}, max={f_max}"
+                )
+
     # ------------------------------------------------------------------
     # Lookup table construction
     # ------------------------------------------------------------------
 
     def _build_vertex_polygon_lookup(self):
         """Build vertex -> triangle lookup using arrays."""
+        self._validate_faces()
         V = len(self._verts)
         F = len(self._faces)
         if _HAS_ACCEL and F > 0:
@@ -146,6 +239,7 @@ class Triangulation:
 
     def _build_polygon_polygon_lookup(self):
         """Build triangle neighbour table using edge hashing."""
+        self._validate_faces()
         F = len(self._faces)
         if _HAS_ACCEL and F > 0:
             self._neighbours = build_neighbour_table(
@@ -155,15 +249,30 @@ class Triangulation:
             edge_map = {}
             for i in range(F):
                 for j in range(3):
-                    v0 = self._faces[i, j]
-                    v1 = self._faces[i, (j + 1) % 3]
-                    key = (min(v0, v1), max(v0, v1))
-                    if key in edge_map:
-                        other_tri, other_edge = edge_map[key]
-                        self._neighbours[i, j] = other_tri
-                        self._neighbours[other_tri, other_edge] = i
-                    else:
+                    v0 = int(self._faces[i, j])
+                    v1 = int(self._faces[i, (j + 1) % 3])
+                    if v0 == v1:
+                        continue
+                    key = (v0, v1) if v0 < v1 else (v1, v0)
+                    if key not in edge_map:
                         edge_map[key] = (i, j)
+                    else:
+                        entry = edge_map[key]
+                        if entry is None:
+                            continue
+                        if len(entry) == 2:
+                            other_tri, other_edge = entry
+                            if other_tri == i:
+                                edge_map[key] = None
+                            else:
+                                self._neighbours[i, j] = other_tri
+                                self._neighbours[other_tri, other_edge] = i
+                                edge_map[key] = (other_tri, other_edge, i, j)
+                        else:
+                            t0, e0, t1, e1 = entry
+                            self._neighbours[t0, e0] = NEIGHBOUR_UNASSIGNED
+                            self._neighbours[t1, e1] = NEIGHBOUR_UNASSIGNED
+                            edge_map[key] = None
 
     def create_vertex_polygon_lookup_table(self):
         """Public interface — consolidates lists then builds lookup."""
@@ -183,6 +292,18 @@ class Triangulation:
     def _precompute(self):
         """Compute normals, areas, centroids, edge lengths, dihedral angles."""
         F = len(self._faces)
+        V = len(self._verts)
+
+        if F == 0:
+            self._normals_cache = np.empty((0, 3), dtype=np.float64)
+            self._areas_cache = np.empty((0,), dtype=np.float64)
+            self._coms_cache = np.empty((0, 3), dtype=np.float64)
+            self._edge_lengths_cache = np.empty((0, 3), dtype=np.float64)
+            self._dihedral_angles_cache = np.zeros((0, 3), dtype=np.float64)
+            self._vertex_angles_cache = np.empty((0, 3), dtype=np.float64)
+            self._vertex_angle_sums_cache = np.zeros(V, dtype=np.float64)
+            self._finalized = True
+            return
 
         # Vertices of each triangle: (F, 3)
         v0 = self._verts[self._faces[:, 0]]
@@ -194,7 +315,8 @@ class Triangulation:
         edge2 = v2 - v0
         cross = np.cross(edge1, edge2)  # (F, 3)
         norms = np.linalg.norm(cross, axis=1)  # (F,)
-        n_degenerate = int(np.sum(norms == 0))
+        valid_face = norms > 0
+        n_degenerate = int(np.sum(~valid_face))
         if n_degenerate:
             warnings.warn(
                 f"{n_degenerate} degenerate (zero-area) triangle(s) detected; "
@@ -203,45 +325,43 @@ class Triangulation:
                 stacklevel=3,
             )
         # Avoid division by zero for degenerate triangles
-        safe_norms = np.where(norms > 0, norms, 1.0)
-        self._normals = cross / safe_norms[:, None]
-        self._areas = norms / 2.0
-        self._coms = (v0 + v1 + v2) / 3.0
+        safe_norms = np.where(valid_face, norms, 1.0)
+        self._normals_cache = cross / safe_norms[:, None]
+        self._areas_cache = norms / 2.0
+        self._coms_cache = (v0 + v1 + v2) / 3.0
 
         # Edge lengths: edge j connects vertex j to vertex (j+1)%3
-        self._edge_lengths = np.empty((F, 3), dtype=np.float64)
-        self._edge_lengths[:, 0] = np.linalg.norm(v1 - v0, axis=1)
-        self._edge_lengths[:, 1] = np.linalg.norm(v2 - v1, axis=1)
-        self._edge_lengths[:, 2] = np.linalg.norm(v0 - v2, axis=1)
+        self._edge_lengths_cache = np.empty((F, 3), dtype=np.float64)
+        self._edge_lengths_cache[:, 0] = np.linalg.norm(v1 - v0, axis=1)
+        self._edge_lengths_cache[:, 1] = np.linalg.norm(v2 - v1, axis=1)
+        self._edge_lengths_cache[:, 2] = np.linalg.norm(v0 - v2, axis=1)
 
         # Dihedral angles
-        self._dihedral_angles = np.zeros((F, 3), dtype=np.float64)
+        self._dihedral_angles_cache = np.zeros((F, 3), dtype=np.float64)
         for j in range(3):
             nb = self._neighbours[:, j]  # (F,)
-            mask = nb != NEIGHBOUR_UNASSIGNED
+            has_nb = nb != NEIGHBOUR_UNASSIGNED
+            nb_safe = np.where(has_nb, nb, 0)
+            mask = has_nb & valid_face & valid_face[nb_safe]
             if not np.any(mask):
                 continue
             tri_idx = np.where(mask)[0]
             nb_idx = nb[tri_idx]
 
-            n1 = self._normals[tri_idx]
-            n2 = self._normals[nb_idx]
+            n1 = self._normals_cache[tri_idx]
+            n2 = self._normals_cache[nb_idx]
             cos_angle = np.sum(n1 * n2, axis=1)
             cos_angle = np.clip(cos_angle, -1.0, 1.0)
             alpha = np.arccos(cos_angle)
 
-            # Convexity check
-            com1 = self._coms[tri_idx]
-            com2 = self._coms[nb_idx]
-            convex_vec = com1 + n1 - com2 - n2
-            concave_vec = com1 - n1 - com2 + n2
-            convex_sq = np.sum(convex_vec ** 2, axis=1)
-            concave_sq = np.sum(concave_vec ** 2, axis=1)
-            sign = np.where(convex_sq < concave_sq, -1.0, 1.0)
-            self._dihedral_angles[tri_idx, j] = alpha * sign
+            # Scale-invariant convexity check
+            d = self._coms_cache[tri_idx] - self._coms_cache[nb_idx]
+            dn = n1 - n2
+            sign = np.where(np.sum(d * dn, axis=1) < 0.0, -1.0, 1.0)
+            self._dihedral_angles_cache[tri_idx, j] = alpha * sign
 
         # Precompute vertex angles: angle at vertex j of triangle i
-        self._vertex_angles = np.empty((F, 3), dtype=np.float64)
+        self._vertex_angles_cache = np.empty((F, 3), dtype=np.float64)
         for j in range(3):
             vi = self._verts[self._faces[:, j]]
             vj = self._verts[self._faces[:, (j + 1) % 3]]
@@ -250,16 +370,15 @@ class Triangulation:
             b_vec = vi - vk
             a_norm = np.linalg.norm(a_vec, axis=1)
             b_norm = np.linalg.norm(b_vec, axis=1)
-            safe_denom = np.where((a_norm * b_norm) > 0, a_norm * b_norm, 1.0)
-            cos_val = np.sum(a_vec * b_vec, axis=1) / safe_denom
-            cos_val = np.clip(cos_val, -1.0, 1.0)
-            self._vertex_angles[:, j] = np.arccos(cos_val)
+            denom = a_norm * b_norm
+            safe_denom = np.where(denom > 0, denom, 1.0)
+            cos_val = np.clip(np.sum(a_vec * b_vec, axis=1) / safe_denom, -1.0, 1.0)
+            self._vertex_angles_cache[:, j] = np.where(denom > 0, np.arccos(cos_val), 0.0)
 
         # Precompute per-vertex angle sums
-        V = len(self._verts)
-        self._vertex_angle_sums = np.zeros(V, dtype=np.float64)
+        self._vertex_angle_sums_cache = np.zeros(V, dtype=np.float64)
         for j in range(3):
-            np.add.at(self._vertex_angle_sums, self._faces[:, j], self._vertex_angles[:, j])
+            np.add.at(self._vertex_angle_sums_cache, self._faces[:, j], self._vertex_angles_cache[:, j])
 
         self._finalized = True
 
@@ -299,8 +418,8 @@ class Triangulation:
 
     def get_triangles_of_vertex(self, a):
         if self._vt_offsets is not None:
-            return self._vt_indices[self._vt_offsets[a]:self._vt_offsets[a + 1]]
-        return self._vertex_triangles[a]
+            return self._vt_indices[self._vt_offsets[a]:self._vt_offsets[a + 1]].tolist()
+        return list(self._vertex_triangles[a])
 
     def ith_neighbour_of_triangle(self, a, i):
         return int(self._neighbours[a, i])

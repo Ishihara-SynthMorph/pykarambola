@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=64", "numpy>=1.22"]
+requires = ["setuptools>=64", "numpy>=1.22", "cython>=3.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pykarambola"
-version = "0.7.0"
+version = "0.7.1"
 description = "Python implementation of Karambola – Minkowski tensor morphometry of 3D structures"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -38,9 +38,15 @@ Homepage = "https://github.com/Ishihara-SynthMorph/pykarambola"
 Documentation = "https://github.com/Ishihara-SynthMorph/pykarambola#readme"
 "Bug Tracker" = "https://github.com/Ishihara-SynthMorph/pykarambola/issues"
 
+[project.scripts]
+pykarambola = "pykarambola.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest", "scikit-image>=0.19"]
-accel = ["cython>=3.0"]
+# Cython is a build-time dependency in [build-system].requires (compiled
+# automatically when a C compiler is available); keep [accel] as an empty
+# extra for backwards compatibility without pulling Cython in at runtime.
+accel = []
 glb = ["trimesh"]
 stl = ["numpy-stl"]
 notebooks = ["scikit-image>=0.19", "matplotlib", "seaborn", "pandas", "medmnist", "tifffile", "scikit-learn", "pooch", "pyvista", "python-pptx"]
