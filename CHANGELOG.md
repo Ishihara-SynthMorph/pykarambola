@@ -9,6 +9,33 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `minkowski_tensors_from_scalar_field(field, level, ...)` computes Minkowski
+  tensors directly on an isosurface extracted from a continuous 3D scalar field
+  (e.g. segmentation probability maps with `level=0.5`, signed distance
+  functions with `level=0.0, interior='below'`, or intensity volumes),
+  preserving sub-voxel boundary interpolation instead of thresholding to a
+  binary mask first. Supports `interior='above' | 'below'`, `autolabel`,
+  exterior `pad` / `pad_value`, `return_count`, and `return_meshes`. (#143)
+
+### Performance
+- Per-component mesh extraction in `minkowski_tensors`
+  (`center='centroid_mesh', center_per_label=True`),
+  `minkowski_tensors_from_label_image(..., autolabel=True, return_meshes=True)`,
+  and `minkowski_tensors_from_scalar_field(..., autolabel=True, return_meshes=True)`
+  now groups faces in a single stable sort pass and remaps vertex indices via
+  `np.searchsorted`, reducing scaling from O(K × (V + F)) to O((V + F) log V)
+  for meshes with K components, and avoids a duplicate component-labeling pass
+  in `minkowski_tensors_from_label_image`. (#180)
+
+### Fixed
+- `minkowski_tensors_from_label_image()` and
+  `minkowski_tensors_from_scalar_field()` now validate `compute`,
+  `compute_eigensystems`, `msm_max_l`, and `center` upfront before returning
+  empty results on empty inputs. (#180)
+- `_label_mesh_components()` now renumbers component labels contiguously from
+  `1..K` even when face vertex indices contain unreferenced gaps. (#179)
+
 ---
 
 ## [0.7.1] - 2026-12-07
