@@ -3246,28 +3246,36 @@ def imt_pointpattern(
     seeds,
     *,
     box=None,
+    roi=None,
+    weights=None,
     max_s=12,
     compute='imt',
     center='reference_centroid',
+    neighbor_orders=None,
 ):
-    """Compute 2D Irreducible Minkowski Tensors of Voronoi cells for a point pattern.
+    """Compute 2D Irreducible Minkowski Tensors of Voronoi/Laguerre cells for a point pattern.
 
-    Uses ``scipy.spatial.Voronoi`` (Qhull) with 3x3 ghost-seed tiling for
-    periodic rectangular domains ``[0, Lx) x [0, Ly)``. Every bounded Voronoi
-    cell is strictly oriented counterclockwise (CCW) before IMT evaluation;
-    unbounded cells (in non-periodic mode) receive ``NaN``.
+    Supports open domains, periodic rectangular domains ``[0, Lx) x [0, Ly)``,
+    convex ROI polygon clipping (eliminating ``NaN`` border cells), weighted
+    Laguerre (power) tessellations, and neighbor/bond orientational order
+    parameters. Every bounded cell is strictly oriented counterclockwise (CCW)
+    before IMT evaluation; unbounded cells (open domain without ``roi``)
+    receive ``NaN``, whereas buried zero-area Laguerre cells receive
+    ``area = 0.0, perimeter = 0.0`` to preserve domain area conservation.
 
     Parameters
     ----------
     seeds : (N, 2) array_like
         2D seed point coordinates ``(x, y)``.
     box : float, (1,) or (2,) array_like, or None, optional
-        If ``None`` (default), compute the open (non-periodic) Voronoi
-        tessellation; unbounded cells are filled with ``NaN``.
-        If provided, compute the periodic Voronoi tessellation on
-        ``[0, Lx) x [0, Ly)`` (a scalar ``L`` or length-1 sequence specifies
-        a square box ``(L, L)``). All seeds must satisfy
-        ``0 <= x < Lx`` and ``0 <= y < Ly``.
+        If ``None`` (default), compute the non-periodic tessellation (open
+        unless ``roi`` is provided). If provided, compute the periodic
+        tessellation on ``[0, Lx) x [0, Ly)``.
+    roi : (K, 2) array_like or None, optional
+        Optional convex 2D polygon clipping each Voronoi/Laguerre cell.
+    weights : (N,) array_like or None, optional
+        Optional scalar Laguerre power weights :math:`w_i` per seed (cell
+        minimizing :math:`\\|\\mathbf{x} - \\mathbf{s}_i\\|^2 - w_i`).
     max_s : int, optional
         Maximum angular order :math:`s` (default 12).
     compute : str or sequence of str, optional
@@ -3276,6 +3284,10 @@ def imt_pointpattern(
         ``'bispectrum'``, ``'all'``, or an explicit list of names/presets.
     center : {'reference_centroid', 'centroid_area'} or None or (2,) array_like, optional
         Reference origin for position-weighted moments (``w010..w220``).
+    neighbor_orders : int, sequence of int, or None, optional
+        Optional symmetry orders (e.g. ``(2, 6)``) for computing Voronoi/Laguerre
+        bond-orientational order ``psi_bond_{p}``, ``q_bond_{p}`` and
+        neighborhood-averaged shape order ``psi_neighbor_{p}``, ``q_neighbor_{p}``.
 
     Returns
     -------
@@ -3307,6 +3319,92 @@ def imt_pointpattern(
         }
     else:
         result = None
+
+    use_tissue = (roi is not None) or (weights is not None) or (neighbor_orders is not None)
+    if use_tissue:
+        from .imt2d_tissue import (
+            _compute_neighbor_order_metrics,
+            _parse_neighbor_orders,
+            voronoi_laguerre_cells,
+        )
+
+        ord_t = _parse_neighbor_orders(neighbor_orders)
+        eff_max_s = max(max_s, max(ord_t)) if ord_t else max_s
+        tess = voronoi_laguerre_cells(pts, box=box, roi=roi, weights=weights)
+        cells = tess['cells']
+        ext_items = [None] * n if not is_default_imt else None
+        need_nbr_psi = bool(ord_t) and (is_default_imt is False or eff_max_s > max_s)
+        psi_for_nbr = (
+            np.full((n, eff_max_s + 1), np.nan + 1j * np.nan, dtype=np.complex128)
+            if (ord_t and need_nbr_psi) else None
+        )
+
+        for i in range(n):
+            poly = cells[i]
+            if poly is None:
+                continue
+            if len(poly) == 0:
+                if is_default_imt:
+                    z_psi = np.zeros(max_s + 1, dtype=np.complex128)
+                    res_i = _finalize_single_result(0.0, 0.0, z_psi)
+                    areas[i] = res_i['area']
+                    perimeters[i] = res_i['perimeter']
+                    w102_betas[i] = res_i['w102_beta']
+                    isopers[i] = res_i['isoper']
+                    psis[i] = res_i['psi']
+                    qs[i] = res_i['q']
+                else:
+                    ext_items[i] = _finalize_extended_result(
+                        wanted=wanted,
+                        center_mode=center_mode,
+                        center_arr=center_arr,
+                        max_s=max_s,
+                        area=0.0,
+                        perimeter=0.0,
+                        psi=np.zeros(max_s + 1, dtype=np.complex128),
+                        euler=0.0,
+                        num_components=0,
+                        num_holes=0,
+                        anchor_xy=np.zeros(2, dtype=np.float64),
+                        w010_loc=np.zeros(2, dtype=np.float64),
+                        w020_loc=np.zeros((2, 2), dtype=np.float64),
+                        w100=0.0,
+                        w110_loc=np.zeros(2, dtype=np.float64),
+                        w120_loc=np.zeros((2, 2), dtype=np.float64),
+                        w200=0.0,
+                        w210_loc=np.zeros(2, dtype=np.float64),
+                        w220_loc=np.zeros((2, 2), dtype=np.float64),
+                        total_abs_curvature=0.0,
+                        psi_curv=np.zeros(max_s + 1, dtype=np.complex128),
+                    )
+                if psi_for_nbr is not None:
+                    psi_for_nbr[i] = 0.0 + 0.0j
+                continue
+
+            if is_default_imt:
+                area_i, peri_i, psi_i = _polygon_imt_core(poly, max_s, ensure_ccw=False)
+                res_i = _finalize_single_result(area_i, peri_i, psi_i)
+                areas[i] = res_i['area']
+                perimeters[i] = res_i['perimeter']
+                w102_betas[i] = res_i['w102_beta']
+                isopers[i] = res_i['isoper']
+                psis[i] = res_i['psi']
+                qs[i] = res_i['q']
+            else:
+                ext_items[i] = _polygon_imt_extended(
+                    poly, max_s, False,
+                    wanted=wanted, center_mode=center_mode, center_arr=center_arr,
+                )
+
+            if psi_for_nbr is not None:
+                _, _, psi_ext = _polygon_imt_core(poly, eff_max_s, ensure_ccw=False)
+                psi_for_nbr[i] = psi_ext
+
+        res_out = result if is_default_imt else _stack_2d_results(ext_items, n, max_s, wanted, count_dtype=np.float64)
+        if ord_t:
+            psi_src = psi_for_nbr if psi_for_nbr is not None else psis
+            res_out.update(_compute_neighbor_order_metrics(tess, psi_src, ord_t, eff_max_s))
+        return res_out
 
     if box is not None:
         if isinstance(box, bool):
@@ -3423,11 +3521,32 @@ def imt_pointpattern(
     return _stack_2d_results(ext_items, n, max_s, wanted, count_dtype=np.float64)
 
 
+from .imt2d_filtration import (  # noqa: E402
+    imt_quantile_filtration,
+    imt_sdf_filtration,
+)
+from .imt2d_tissue import (  # noqa: E402
+    clip_polygon_convex,
+    cross_compartment_invariants,
+    orientational_order_field,
+    tissue_gnn_features,
+    tissue_order_parameters,
+    voronoi_laguerre_cells,
+)
+
 
 __all__ = [
+    'clip_polygon_convex',
+    'cross_compartment_invariants',
     'imt_image',
     'imt_label_image',
     'imt_pointpattern',
     'imt_polygon',
+    'imt_quantile_filtration',
+    'imt_sdf_filtration',
     'minkowski_map',
+    'orientational_order_field',
+    'tissue_gnn_features',
+    'tissue_order_parameters',
+    'voronoi_laguerre_cells',
 ]
