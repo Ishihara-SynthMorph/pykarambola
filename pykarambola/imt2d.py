@@ -3525,6 +3525,10 @@ from .imt2d_filtration import (  # noqa: E402
     imt_quantile_filtration,
     imt_sdf_filtration,
 )
+from .imt2d_series import (  # noqa: E402
+    imt_stack_2d,
+    imt_timeseries,
+)
 from .imt2d_tissue import (  # noqa: E402
     clip_polygon_convex,
     cross_compartment_invariants,
@@ -3544,6 +3548,8 @@ __all__ = [
     'imt_polygon',
     'imt_quantile_filtration',
     'imt_sdf_filtration',
+    'imt_stack_2d',
+    'imt_timeseries',
     'minkowski_map',
     'orientational_order_field',
     'tissue_gnn_features',
