@@ -49,6 +49,7 @@ dev = ["pytest", "scikit-image>=0.19"]
 accel = []
 glb = ["trimesh"]
 stl = ["numpy-stl"]
+torch = ["torch>=2.0"]
 notebooks = ["scikit-image>=0.19", "matplotlib", "seaborn", "pandas", "medmnist", "tifffile", "scikit-learn", "pooch", "pyvista", "python-pptx"]
 
 [tool.setuptools.packages.find]

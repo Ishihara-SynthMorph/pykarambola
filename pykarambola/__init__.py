@@ -46,4 +46,6 @@ from .imt2d import (
     tissue_order_parameters,
     tissue_gnn_features,
     cross_compartment_invariants,
+    imt_stack_2d,
+    imt_timeseries,
 )
