@@ -38,4 +38,12 @@ from .imt2d import (
     imt_label_image,
     minkowski_map,
     imt_pointpattern,
+    imt_sdf_filtration,
+    imt_quantile_filtration,
+    orientational_order_field,
+    clip_polygon_convex,
+    voronoi_laguerre_cells,
+    tissue_order_parameters,
+    tissue_gnn_features,
+    cross_compartment_invariants,
 )
