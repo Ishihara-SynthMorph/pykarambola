@@ -9,6 +9,14 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **2D Irreducible Minkowski Tensors (`pykarambola.imt2d`)** — pure NumPy/SciPy port of [papaya2](https://github.com/morphometry/papaya2), validated to machine precision against C++ papaya2 (`tests/notebooks/papaya2_pykarambola_validation.ipynb`). (#178)
+  - `imt_polygon()`: 2D IMTs for simple polygons (`area`, `perimeter`, `w102_beta`, `isoper`, `psi`, `q`), with optional `ensure_ccw=True` winding normalization.
+  - `imt_image()`: vectorized interpolated and regular 2D marching squares with scalar or 1D multi-threshold sweeps, physical pixel `spacing`, constant/`'periodic'`/`None` boundary conditions, and bioimage `(row, col)` convention by default (`xy_order=True` for bit-exact papaya2 `(x, y)` phase parity).
+  - `imt_label_image()`: per-label 2D IMTs on integer or boolean label images via $O(HW)$ tight bounding-box cropping, with optional `autolabel=True` (4- or 8-connectivity).
+  - `minkowski_map()`: spatially resolved per-$2 \times 2$-cell complex $\psi_s$ maps that sum directly to `imt_image()["psi"][s]`.
+  - `imt_pointpattern()`: open and periodic (3×3 ghost-seed tiled) 2D Voronoi tessellation IMTs.
+
 ---
 
 ## [0.7.1] - 2026-12-07
