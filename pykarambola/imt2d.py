@@ -84,12 +84,18 @@ Papaya2's Cartesian ``image[x, y]`` convention of shape ``(nx, ny)`` and
 ``spacing=(sx, sy)``.
 """
 
+import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+from scipy.ndimage import distance_transform_edt as _ndimage_edt
 from scipy.ndimage import find_objects as _ndimage_find_objects
+from scipy.ndimage import gaussian_filter as _ndimage_gaussian_filter
 from scipy.ndimage import label as _ndimage_label
 from scipy.spatial import QhullError, Voronoi
+
+_UNSET = object()
 
 # ---------------------------------------------------------------------------
 # Marching-squares 16-case lookup tables
@@ -2060,6 +2066,519 @@ def _stack_2d_results(items, n_total, max_s, wanted, count_dtype=np.int64):
     return out
 
 
+def _stacked_to_flat_columns(labels, stacked, max_s):
+    """Flatten stacked 2D IMT result dict into ``dict[str, 1D ndarray]``."""
+    cols = {'label': np.asarray(labels, dtype=np.int64)}
+    for k, arr in stacked.items():
+        if k in ('psi', 'psi_curv'):
+            for s in range(max_s + 1):
+                cols[f'{k}_{s}_re'] = np.ascontiguousarray(arr[:, s].real, dtype=np.float64)
+                cols[f'{k}_{s}_im'] = np.ascontiguousarray(arr[:, s].imag, dtype=np.float64)
+        elif k in ('q', 'q_curv'):
+            for s in range(max_s + 1):
+                cols[f'{k}_{s}'] = np.ascontiguousarray(arr[:, s], dtype=np.float64)
+        elif k == 'bispectrum':
+            for idx in range(arr.shape[1]):
+                s_val = idx + 2
+                cols[f'bispectrum_{s_val}_re'] = np.ascontiguousarray(arr[:, idx].real, dtype=np.float64)
+                cols[f'bispectrum_{s_val}_im'] = np.ascontiguousarray(arr[:, idx].imag, dtype=np.float64)
+        elif k == 'bispectrum_curv':
+            for idx in range(arr.shape[1]):
+                s_val = idx + 2
+                cols[f'bispectrum_curv_{s_val}_re'] = np.ascontiguousarray(arr[:, idx].real, dtype=np.float64)
+                cols[f'bispectrum_curv_{s_val}_im'] = np.ascontiguousarray(arr[:, idx].imag, dtype=np.float64)
+        elif np.iscomplexobj(arr):
+            cols[f'{k}_re'] = np.ascontiguousarray(arr.real, dtype=np.float64)
+            cols[f'{k}_im'] = np.ascontiguousarray(arr.imag, dtype=np.float64)
+        elif k in ('w010', 'w110', 'w210'):
+            cols[f'{k}_x'] = np.ascontiguousarray(arr[:, 0], dtype=np.float64)
+            cols[f'{k}_y'] = np.ascontiguousarray(arr[:, 1], dtype=np.float64)
+        elif k in ('w020', 'w120', 'w220', 'w102'):
+            cols[f'{k}_xx'] = np.ascontiguousarray(arr[:, 0, 0], dtype=np.float64)
+            cols[f'{k}_xy'] = np.ascontiguousarray(arr[:, 0, 1], dtype=np.float64)
+            cols[f'{k}_yy'] = np.ascontiguousarray(arr[:, 1, 1], dtype=np.float64)
+        elif k.endswith('_eigvals'):
+            base = k[:-8]
+            cols[f'{base}_eigval_0'] = np.ascontiguousarray(arr[:, 0], dtype=np.float64)
+            cols[f'{base}_eigval_1'] = np.ascontiguousarray(arr[:, 1], dtype=np.float64)
+        elif k.endswith('_eigvecs'):
+            base = k[:-8]
+            cols[f'{base}_eigvec_0_x'] = np.ascontiguousarray(arr[:, 0, 0], dtype=np.float64)
+            cols[f'{base}_eigvec_0_y'] = np.ascontiguousarray(arr[:, 1, 0], dtype=np.float64)
+            cols[f'{base}_eigvec_1_x'] = np.ascontiguousarray(arr[:, 0, 1], dtype=np.float64)
+            cols[f'{base}_eigvec_1_y'] = np.ascontiguousarray(arr[:, 1, 1], dtype=np.float64)
+        else:
+            cols[k] = np.ascontiguousarray(arr)
+    return cols
+
+
+def _flat_columns_to_table(cols):
+    """Convert flat ``dict[str, 1D ndarray]`` into a 1D NumPy structured array."""
+    n = len(next(iter(cols.values()))) if cols else 0
+    dtype = [(name, arr.dtype) for name, arr in cols.items()]
+    table = np.empty(n, dtype=dtype)
+    for name, arr in cols.items():
+        table[name] = arr
+    return table
+
+
+def _pack_label_results(unique_labels, items, return_format, max_s, wanted):
+    """Format per-label results as ``'dict'``, ``'arrays'``, or ``'table'``."""
+    n = len(unique_labels)
+    if return_format == 'dict':
+        if n == 0:
+            return {}
+        return {int(unique_labels[k]): items[k] for k in range(n)}
+    stacked = _stack_2d_results(items, n, max_s, wanted, count_dtype=np.int64)
+    cols = _stacked_to_flat_columns(unique_labels, stacked, max_s)
+    if return_format == 'arrays':
+        return cols
+    return _flat_columns_to_table(cols)
+
+
+def _parse_return_format(return_format):
+    if return_format not in ('dict', 'arrays', 'table'):
+        raise ValueError(
+            f"return_format must be 'dict', 'arrays', or 'table'; got {return_format!r}"
+        )
+    return return_format
+
+
+def _parse_n_jobs(n_jobs):
+    if isinstance(n_jobs, bool) or not isinstance(n_jobs, (int, np.integer)):
+        raise ValueError(f"n_jobs must be a non-zero integer, got {n_jobs!r}")
+    n_jobs = int(n_jobs)
+    if n_jobs == 0:
+        raise ValueError("n_jobs must be non-zero")
+    if n_jobs > 0:
+        return n_jobs
+    cpu = os.cpu_count() or 1
+    return max(1, cpu + 1 + n_jobs)
+
+
+def _parse_smooth(smooth, smooth_sigma):
+    if smooth is None or smooth is False:
+        return None, 0.0
+    if isinstance(smooth, bool):
+        raise ValueError(f"smooth must be None, 'gaussian', 'sdf', or a positive float; got {smooth!r}")
+    if isinstance(smooth, str):
+        if smooth not in ('gaussian', 'sdf'):
+            raise ValueError(
+                f"smooth must be None, 'gaussian', 'sdf', or a positive float; got {smooth!r}"
+            )
+        if isinstance(smooth_sigma, bool):
+            raise ValueError(f"smooth_sigma must be a finite number, got {smooth_sigma!r}")
+        sig = float(smooth_sigma)
+        if not np.isfinite(sig):
+            raise ValueError(f"smooth_sigma must be finite, got {smooth_sigma!r}")
+        if smooth == 'gaussian' and sig <= 0.0:
+            raise ValueError(f"smooth_sigma must be > 0 for smooth='gaussian', got {sig!r}")
+        if smooth == 'sdf' and sig < 0.0:
+            raise ValueError(f"smooth_sigma must be >= 0 for smooth='sdf', got {sig!r}")
+        return smooth, sig
+    try:
+        sig = float(smooth)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"smooth must be None, 'gaussian', 'sdf', or a positive float; got {smooth!r}"
+        ) from exc
+    if not (np.isfinite(sig) and sig > 0.0):
+        raise ValueError(f"smooth sigma must be positive and finite, got {smooth!r}")
+    return 'gaussian', sig
+
+
+def _parse_label_boundary(boundary, pad):
+    if boundary is _UNSET:
+        return 0.0 if pad else None
+    if boundary is None:
+        return None
+    if isinstance(boundary, str):
+        if boundary == 'periodic':
+            return 'periodic'
+        raise ValueError(
+            f"boundary must be 0.0, 'periodic', or None; got {boundary!r}"
+        )
+    if isinstance(boundary, bool):
+        raise ValueError(f"boundary must be 0.0, 'periodic', or None; got {boundary!r}")
+    raw = np.asarray(boundary)
+    if raw.dtype == np.bool_ or raw.ndim != 0:
+        raise ValueError(f"boundary must be 0.0, 'periodic', or None; got {boundary!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"boundary must be 0.0, 'periodic', or None; got {boundary!r}") from exc
+    if not np.isfinite(val) or val != 0.0:
+        raise ValueError(
+            f"constant boundary for label images must be 0.0, got {boundary!r}"
+        )
+    return 0.0
+
+
+def _smooth_binary_mask_and_level(mask_bool, smooth_mode, smooth_sigma, level, dx, dy):
+    """Return ``(scalar_field, eff_threshold)`` for an anti-aliased binary mask."""
+    if smooth_mode == 'gaussian':
+        field = _ndimage_gaussian_filter(
+            mask_bool.astype(np.float64),
+            sigma=(smooth_sigma, smooth_sigma),
+            mode='constant',
+            cval=0.0,
+        )
+        return field, float(level)
+
+    # Half-pixel-centered Euclidean SDF + optional light Gaussian smoothing
+    h = min(dx, dy)
+    if not np.any(mask_bool):
+        return np.full(mask_bool.shape, -h, dtype=np.float64), 0.0
+    if np.all(mask_bool):
+        return np.full(mask_bool.shape, h, dtype=np.float64), 0.0
+    d_in = _ndimage_edt(mask_bool, sampling=(dx, dy))
+    d_out = _ndimage_edt(~mask_bool, sampling=(dx, dy))
+    sdf = np.where(mask_bool, d_in - 0.5 * h, -(d_out - 0.5 * h))
+    if smooth_sigma > 0.0:
+        sdf_s = _ndimage_gaussian_filter(sdf, sigma=(smooth_sigma, smooth_sigma), mode='nearest')
+        if np.max(sdf_s) > 0.0:
+            sdf = sdf_s
+    return sdf, 0.0
+
+
+_FALLBACK_ONLY_KEYS = {
+    'psi_curv', 'q_curv', 'total_abs_curvature', 'ruffling_index', 'bispectrum_curv',
+    'w210', 'w220', 'w220_beta', 'w220_trace', 'w220_trace_ratio',
+    'centroid_offset_20', 'centroid_offset_21',
+    'num_components', 'num_holes',
+}
+
+
+def _imt_label_image_single_pass(
+    work_lbl,
+    origin_lbl,
+    unique_labels,
+    x_min,
+    x_max,
+    y_min,
+    y_max,
+    n_autolabeled,
+    eff_level,
+    dx,
+    dy,
+    connect_black,
+    max_s,
+    wanted,
+    is_default_imt,
+    center_mode,
+    center_arr,
+    return_format,
+):
+    """Single-pass vectorized multi-label 2x2 cell accumulation via ``np.bincount``."""
+    n_lab = unique_labels.size
+    need_w0 = bool(wanted & {
+        'w010', 'w020', 'w020_beta', 'w020_trace', 'w020_trace_ratio',
+        'centroid_offset_10', 'w020_w102_angle', 'w020_w102_align',
+        'bispectrum_centroid', 'bispectrum_centroid_odd', 'bispectrum_w020',
+    }) or (
+        center_mode == 'centroid_area'
+        and bool(wanted & {'w110', 'w120', 'w120_trace', 'w120_trace_ratio'})
+    )
+    need_w1 = bool(wanted & {
+        'w110', 'w120', 'w120_beta', 'w120_trace', 'w120_trace_ratio',
+        'centroid_offset_10', 'bispectrum_centroid', 'bispectrum_centroid_odd',
+    })
+    need_moments = need_w0 or need_w1
+
+    # 16-case cell LUT matching exact marching-squares geometry
+    lut_area = np.zeros(16, dtype=np.float64)
+    lut_perim = np.zeros(16, dtype=np.float64)
+    lut_euler = np.zeros(16, dtype=np.float64)
+    lut_psi = np.zeros((16, max_s + 1), dtype=np.complex128)
+    if need_moments:
+        lut_w010 = np.zeros((16, 2), dtype=np.float64)
+        lut_w020 = np.zeros((16, 2, 2), dtype=np.float64)
+        lut_w110 = np.zeros((16, 2), dtype=np.float64)
+        lut_w120 = np.zeros((16, 2, 2), dtype=np.float64)
+        patch_wanted = {'area', 'perimeter', 'psi', 'euler', 'w010', 'w020', 'w110', 'w120'}
+    else:
+        patch_wanted = {'area', 'perimeter', 'psi', 'euler'}
+
+    for b in range(16):
+        p_b = np.array(
+            [[float(b & 1), float((b >> 1) & 1)], [float((b >> 2) & 1), float((b >> 3) & 1)]],
+            dtype=np.float64,
+        )
+        res_b = _marching_squares_extended(
+            p_b, eff_level, dx, dy, False, False, connect_black, max_s,
+            wanted=patch_wanted, center_mode='origin', center_arr=None,
+            origin_xy=(0.0, 0.0), is_periodic=False,
+        )
+        lut_area[b] = res_b['area']
+        lut_perim[b] = res_b['perimeter']
+        lut_euler[b] = res_b['euler']
+        lut_psi[b] = res_b['psi']
+        if need_moments:
+            lut_w010[b] = res_b['w010']
+            lut_w020[b] = res_b['w020']
+            lut_w110[b] = res_b['w110']
+            lut_w120[b] = res_b['w120']
+
+    # Dense mapping helper from label IDs -> 0..n_lab-1
+    if n_autolabeled is not None:
+        def _map_idx(labs):
+            return labs.astype(np.intp, copy=False) - 1
+    else:
+        min_lab = int(unique_labels[0])
+        max_lab = int(unique_labels[-1])
+        if min_lab >= 0 and max_lab <= max(65536, 4 * work_lbl.size):
+            id_lut = np.full(max_lab + 1, -1, dtype=np.intp)
+            id_lut[unique_labels] = np.arange(n_lab, dtype=np.intp)
+
+            def _map_idx(labs):
+                return id_lut[labs]
+        else:
+            def _map_idx(labs):
+                return np.searchsorted(unique_labels, labs)
+
+    counts = np.zeros((n_lab, 16), dtype=np.int64)
+    w010_loc = np.zeros((n_lab, 2), dtype=np.float64) if need_w0 else None
+    w020_loc = np.zeros((n_lab, 2, 2), dtype=np.float64) if need_w0 else None
+    w110_loc = np.zeros((n_lab, 2), dtype=np.float64) if need_w1 else None
+    w120_loc = np.zeros((n_lab, 2, 2), dtype=np.float64) if need_w1 else None
+
+    if need_moments:
+        ax = 0.5 * (x_min.astype(np.float64) + x_max.astype(np.float64)) * dx
+        ay = 0.5 * (y_min.astype(np.float64) + y_max.astype(np.float64)) * dy
+    else:
+        ax = ay = None
+
+    nx_w, ny_w = work_lbl.shape
+    if nx_w >= 2 and ny_w >= 2:
+        c00 = work_lbl[:-1, :-1]
+        c01 = work_lbl[:-1, 1:]
+        c10 = work_lbl[1:, :-1]
+        c11 = work_lbl[1:, 1:]
+
+        same_all = (c00 == c01) & (c00 == c10) & (c00 == c11)
+        full_mask = same_all & (c00 != 0)
+        if np.any(full_mask):
+            full_idx = _map_idx(c00[full_mask])
+            counts[:, 15] = np.bincount(full_idx, minlength=n_lab)
+            if need_w0:
+                fx, fy = np.nonzero(full_mask)
+                dx_f = fx.astype(np.float64) * dx + origin_lbl[0] - ax[full_idx]
+                dy_f = fy.astype(np.float64) * dy + origin_lbl[1] - ay[full_idx]
+                a15 = lut_area[15]
+                m1x15, m1y15 = lut_w010[15, 0], lut_w010[15, 1]
+                m2xx15, m2xy15, m2yy15 = lut_w020[15, 0, 0], lut_w020[15, 0, 1], lut_w020[15, 1, 1]
+                w010_loc[:, 0] += np.bincount(full_idx, weights=m1x15 + a15 * dx_f, minlength=n_lab)
+                w010_loc[:, 1] += np.bincount(full_idx, weights=m1y15 + a15 * dy_f, minlength=n_lab)
+                w020_loc[:, 0, 0] += np.bincount(
+                    full_idx, weights=m2xx15 + 2.0 * dx_f * m1x15 + a15 * dx_f * dx_f, minlength=n_lab
+                )
+                w020_loc[:, 1, 1] += np.bincount(
+                    full_idx, weights=m2yy15 + 2.0 * dy_f * m1y15 + a15 * dy_f * dy_f, minlength=n_lab
+                )
+                w020_xy = np.bincount(
+                    full_idx,
+                    weights=m2xy15 + dx_f * m1y15 + dy_f * m1x15 + a15 * dx_f * dy_f,
+                    minlength=n_lab,
+                )
+                w020_loc[:, 0, 1] += w020_xy
+                w020_loc[:, 1, 0] += w020_xy
+
+        mixed_mask = ~same_all
+        if np.any(mixed_mask):
+            m00 = c00[mixed_mask]
+            m01 = c01[mixed_mask]
+            m10 = c10[mixed_mask]
+            m11 = c11[mixed_mask]
+
+            if need_moments:
+                mx, my = np.nonzero(mixed_mask)
+
+            emit_idx_parts = []
+            emit_bit_parts = []
+            emit_cx_parts = []
+            emit_cy_parts = []
+
+            e0 = m00 != 0
+            if np.any(e0):
+                l0 = m00[e0]
+                b0 = (
+                    1
+                    | ((m01[e0] == l0).astype(np.intp) << 1)
+                    | ((m10[e0] == l0).astype(np.intp) << 2)
+                    | ((m11[e0] == l0).astype(np.intp) << 3)
+                )
+                emit_idx_parts.append(_map_idx(l0))
+                emit_bit_parts.append(b0)
+                if need_moments:
+                    emit_cx_parts.append(mx[e0])
+                    emit_cy_parts.append(my[e0])
+
+            e1 = (m01 != 0) & (m01 != m00)
+            if np.any(e1):
+                l1 = m01[e1]
+                b1 = (
+                    2
+                    | ((m10[e1] == l1).astype(np.intp) << 2)
+                    | ((m11[e1] == l1).astype(np.intp) << 3)
+                )
+                emit_idx_parts.append(_map_idx(l1))
+                emit_bit_parts.append(b1)
+                if need_moments:
+                    emit_cx_parts.append(mx[e1])
+                    emit_cy_parts.append(my[e1])
+
+            e2 = (m10 != 0) & (m10 != m00) & (m10 != m01)
+            if np.any(e2):
+                l2 = m10[e2]
+                b2 = 4 | ((m11[e2] == l2).astype(np.intp) << 3)
+                emit_idx_parts.append(_map_idx(l2))
+                emit_bit_parts.append(b2)
+                if need_moments:
+                    emit_cx_parts.append(mx[e2])
+                    emit_cy_parts.append(my[e2])
+
+            e3 = (m11 != 0) & (m11 != m00) & (m11 != m01) & (m11 != m10)
+            if np.any(e3):
+                emit_idx_parts.append(_map_idx(m11[e3]))
+                emit_bit_parts.append(np.full(int(np.count_nonzero(e3)), 8, dtype=np.intp))
+                if need_moments:
+                    emit_cx_parts.append(mx[e3])
+                    emit_cy_parts.append(my[e3])
+
+            if emit_idx_parts:
+                emit_idx = emit_idx_parts[0] if len(emit_idx_parts) == 1 else np.concatenate(emit_idx_parts)
+                emit_bits = emit_bit_parts[0] if len(emit_bit_parts) == 1 else np.concatenate(emit_bit_parts)
+                counts += np.bincount(
+                    emit_idx * 16 + emit_bits, minlength=n_lab * 16
+                ).reshape(n_lab, 16)
+
+                if need_moments:
+                    ecx = emit_cx_parts[0] if len(emit_cx_parts) == 1 else np.concatenate(emit_cx_parts)
+                    ecy = emit_cy_parts[0] if len(emit_cy_parts) == 1 else np.concatenate(emit_cy_parts)
+                    dx_e = ecx.astype(np.float64) * dx + origin_lbl[0] - ax[emit_idx]
+                    dy_e = ecy.astype(np.float64) * dy + origin_lbl[1] - ay[emit_idx]
+
+                    if need_w0:
+                        ae = lut_area[emit_bits]
+                        m1x = lut_w010[emit_bits, 0]
+                        m1y = lut_w010[emit_bits, 1]
+                        m2xx = lut_w020[emit_bits, 0, 0]
+                        m2xy = lut_w020[emit_bits, 0, 1]
+                        m2yy = lut_w020[emit_bits, 1, 1]
+                        w010_loc[:, 0] += np.bincount(emit_idx, weights=m1x + ae * dx_e, minlength=n_lab)
+                        w010_loc[:, 1] += np.bincount(emit_idx, weights=m1y + ae * dy_e, minlength=n_lab)
+                        w020_loc[:, 0, 0] += np.bincount(
+                            emit_idx, weights=m2xx + 2.0 * dx_e * m1x + ae * dx_e * dx_e, minlength=n_lab
+                        )
+                        w020_loc[:, 1, 1] += np.bincount(
+                            emit_idx, weights=m2yy + 2.0 * dy_e * m1y + ae * dy_e * dy_e, minlength=n_lab
+                        )
+                        w020_xy = np.bincount(
+                            emit_idx,
+                            weights=m2xy + dx_e * m1y + dy_e * m1x + ae * dx_e * dy_e,
+                            minlength=n_lab,
+                        )
+                        w020_loc[:, 0, 1] += w020_xy
+                        w020_loc[:, 1, 0] += w020_xy
+
+                    if need_w1:
+                        pe = 0.5 * lut_perim[emit_bits]
+                        p1x = lut_w110[emit_bits, 0]
+                        p1y = lut_w110[emit_bits, 1]
+                        p2xx = lut_w120[emit_bits, 0, 0]
+                        p2xy = lut_w120[emit_bits, 0, 1]
+                        p2yy = lut_w120[emit_bits, 1, 1]
+                        w110_loc[:, 0] += np.bincount(emit_idx, weights=p1x + pe * dx_e, minlength=n_lab)
+                        w110_loc[:, 1] += np.bincount(emit_idx, weights=p1y + pe * dy_e, minlength=n_lab)
+                        w120_loc[:, 0, 0] += np.bincount(
+                            emit_idx, weights=p2xx + 2.0 * dx_e * p1x + pe * dx_e * dx_e, minlength=n_lab
+                        )
+                        w120_loc[:, 1, 1] += np.bincount(
+                            emit_idx, weights=p2yy + 2.0 * dy_e * p1y + pe * dy_e * dy_e, minlength=n_lab
+                        )
+                        w120_xy = np.bincount(
+                            emit_idx,
+                            weights=p2xy + dx_e * p1y + dy_e * p1x + pe * dx_e * dy_e,
+                            minlength=n_lab,
+                        )
+                        w120_loc[:, 0, 1] += w120_xy
+                        w120_loc[:, 1, 0] += w120_xy
+
+    counts_f = counts.astype(np.float64)
+    areas = counts_f @ lut_area
+    perims = counts_f @ lut_perim
+    psis = counts_f @ lut_psi
+
+    if is_default_imt:
+        qs = np.full((n_lab, max_s + 1), np.nan, dtype=np.float64)
+        isopers = np.full(n_lab, np.nan, dtype=np.float64)
+        w102_betas = np.full(n_lab, np.nan, dtype=np.float64)
+        pos = perims > 0.0
+        if np.any(pos):
+            p_pos = perims[pos]
+            qs[pos] = np.abs(psis[pos]) / p_pos[:, None]
+            qs[pos, 0] = 1.0
+            isopers[pos] = 4.0 * np.pi * areas[pos] / (p_pos * p_pos)
+            if max_s >= 2:
+                q2 = qs[pos, 2]
+                w102_betas[pos] = (1.0 - q2) / (1.0 + q2)
+
+        if return_format == 'dict':
+            return {
+                int(unique_labels[k]): {
+                    'area': float(areas[k]),
+                    'perimeter': float(perims[k]),
+                    'w102_beta': float(w102_betas[k]),
+                    'isoper': float(isopers[k]),
+                    'psi': psis[k],
+                    'q': qs[k],
+                }
+                for k in range(n_lab)
+            }
+        stacked = {
+            'area': areas,
+            'perimeter': perims,
+            'w102_beta': w102_betas,
+            'isoper': isopers,
+            'psi': psis,
+            'q': qs,
+        }
+        cols = _stacked_to_flat_columns(unique_labels, stacked, max_s)
+        return cols if return_format == 'arrays' else _flat_columns_to_table(cols)
+
+    eulers = counts_f @ lut_euler
+    items = []
+    for k in range(n_lab):
+        anchor_k = np.array([ax[k], ay[k]], dtype=np.float64) if need_moments else np.zeros(2, dtype=np.float64)
+        items.append(
+            _finalize_extended_result(
+                wanted=wanted,
+                center_mode=center_mode,
+                center_arr=center_arr,
+                max_s=max_s,
+                area=float(areas[k]),
+                perimeter=float(perims[k]),
+                psi=psis[k],
+                euler=float(eulers[k]),
+                num_components=0,
+                num_holes=0,
+                anchor_xy=anchor_k,
+                w010_loc=w010_loc[k] if need_w0 else np.zeros(2, dtype=np.float64),
+                w020_loc=w020_loc[k] if need_w0 else np.zeros((2, 2), dtype=np.float64),
+                w100=0.5 * float(perims[k]),
+                w110_loc=w110_loc[k] if need_w1 else np.zeros(2, dtype=np.float64),
+                w120_loc=w120_loc[k] if need_w1 else np.zeros((2, 2), dtype=np.float64),
+                w200=float(np.pi * eulers[k]),
+                w210_loc=np.zeros(2, dtype=np.float64),
+                w220_loc=np.zeros((2, 2), dtype=np.float64),
+                total_abs_curvature=0.0,
+                psi_curv=None,
+            )
+        )
+    return _pack_label_results(unique_labels, items, return_format, max_s, wanted)
+
+
+
 def imt_polygon(
     vertices,
     *,
@@ -2347,6 +2866,7 @@ def imt_label_image(
     spacing=(1.0, 1.0),
     level=0.5,
     pad=True,
+    boundary=_UNSET,
     method='interpolated',
     connect='white',
     max_s=12,
@@ -2355,12 +2875,19 @@ def imt_label_image(
     connectivity=1,
     compute='imt',
     center='reference_centroid',
+    smooth=None,
+    smooth_sigma=0.7,
+    return_format='dict',
+    n_jobs=1,
 ):
     """Compute 2D Irreducible Minkowski Tensors for each object in a 2D label image.
 
-    Each non-zero label is cropped to its tight bounding box before running
-    marching squares, giving exact equivalence to full-image analysis in
-    :math:`O(H W)` total time regardless of label count.
+    By default (when ``smooth=None``, ``0 < level < 1``, and requested
+    quantities are cell-local additive), a single-pass vectorized boundary
+    accumulator processes the entire image in one ``np.bincount`` pass. When
+    anti-aliasing (``smooth``), curvature-weighted IMTs, or connected-component
+    counts are requested, each label is cropped to its tight bounding box
+    (optionally in parallel via ``n_jobs``).
 
     Parameters
     ----------
@@ -2373,12 +2900,16 @@ def imt_label_image(
         ``(sy, sx)`` when ``xy_order=False`` and ``(sx, sy)`` when
         ``xy_order=True``. Default is ``(1.0, 1.0)``.
     level : float, optional
-        Isocontour level applied to each label's binary mask (``0.0`` / ``1.0``).
+        Isocontour level applied to each label's mask (``0.0`` / ``1.0``).
         Default is ``0.5``.
     pad : bool, optional
-        If True (default), apply 1-pixel zero-padding around the image so
-        objects touching the border have closed contours. If False, contours
-        at the image border remain unpadded.
+        Used when ``boundary`` is omitted: if True (default), apply 1-pixel
+        zero-padding (``boundary=0.0``) so border objects have closed contours;
+        if False, leave borders unpadded (``boundary=None``).
+    boundary : float, 'periodic', or None, optional
+        Boundary condition: ``0.0`` (1-pixel zero border), ``'periodic'``
+        (periodic torus boundary conditions), or ``None`` (unpadded).
+        Overrides ``pad`` when provided.
     method : {'interpolated', 'regular'}, optional
         Marching squares variant (default ``'interpolated'``).
     connect : {'white', 'black'}, optional
@@ -2392,9 +2923,8 @@ def imt_label_image(
     autolabel : bool, optional
         If False (default), analyze each unique non-zero integer label as a
         single object keyed by its label ID. If True, treat all non-zero
-        pixels as foreground, label connected components via
-        ``scipy.ndimage.label``, and return results keyed by 1-based component
-        ID (``1, 2, ...``).
+        pixels as foreground, label connected components (honoring periodic
+        wrap when ``boundary='periodic'``), and return 1-based component IDs.
     connectivity : {1, 2}, optional
         Neighborhood connectivity used when ``autolabel=True``: ``1`` for
         4-connectivity (default) or ``2`` for 8-connectivity.
@@ -2406,18 +2936,49 @@ def imt_label_image(
         Reference origin for position-weighted moments (``w010..w220``) in
         original image coordinates (crop/pad offsets are shifted back
         automatically).
+    smooth : None, 'gaussian', 'sdf', or float, optional
+        Optional anti-aliasing mode for binary label masks to suppress 45-degree
+        pixel-grid locking in higher harmonics (``q_4, q_8, q_12``).
+        ``'gaussian'`` smooths each mask with ``smooth_sigma`` before
+        interpolated marching squares; ``'sdf'`` builds a half-pixel-centered
+        Euclidean signed distance field (optionally smoothed with
+        ``smooth_sigma``) and contours at ``0.0``. Passing a positive float is
+        shorthand for ``smooth='gaussian', smooth_sigma=float(smooth)``.
+    smooth_sigma : float, optional
+        Gaussian smoothing sigma (in pixels) used when ``smooth='gaussian'`` or
+        ``smooth='sdf'``. Default is ``0.7``.
+    return_format : {'dict', 'arrays', 'table'}, optional
+        Output container:
+
+        - ``'dict'`` (default): ``dict[int, dict]`` keyed by label ID.
+        - ``'arrays'``: flat columnar ``dict[str, 1D ndarray]`` (with ``'label'``,
+          ``'area'``, ``'perimeter'``, ``'w102_beta'``, ``'q_2'``, ...) ready for
+          ``DataFrame`` / Parquet / ``AnnData.obs`` / ``SpatialData``.
+        - ``'table'``: 1D NumPy structured array with the same flat columns.
+    n_jobs : int, optional
+        Number of worker threads used when running per-label fallback (e.g.,
+        ``smooth`` or curvature/topology computation). ``-1`` uses all CPU
+        cores. Default is ``1``.
 
     Returns
     -------
-    dict[int, dict]
-        Mapping from integer label (or 1-based component ID if
-        ``autolabel=True``) to an IMT result dict.
+    dict[int, dict], dict[str, ndarray], or ndarray
+        Per-label IMT results in the requested ``return_format``.
     """
     max_s = _validate_max_s(max_s)
     wanted, is_default_imt = _parse_compute_2d(compute)
     center_mode, center_arr = _parse_center_2d(center)
     dx, dy = _parse_spacing(spacing, xy_order)
     is_regular, _, connect_black = _parse_flags(method, 'white', connect)
+    eff_boundary = _parse_label_boundary(boundary, pad)
+    is_periodic = isinstance(eff_boundary, str) and eff_boundary == 'periodic'
+    eff_pad = (eff_boundary is not None) and (not is_periodic)
+    smooth_mode, eff_sigma = _parse_smooth(smooth, smooth_sigma)
+    return_format = _parse_return_format(return_format)
+    eff_jobs = _parse_n_jobs(n_jobs)
+
+    if isinstance(level, bool):
+        raise ValueError(f"level must be finite, got {level!r}")
     level = float(level)
     if not np.isfinite(level):
         raise ValueError(f"level must be finite, got {level!r}")
@@ -2437,23 +2998,41 @@ def imt_label_image(
         )
         lbl = lbl.astype(np.int64)
 
+    # Work internally in (x, y) order
+    lbl_xy = lbl if xy_order else lbl.T
+    nx, ny = lbl_xy.shape
+
     n_autolabeled = None
     if autolabel:
         if isinstance(connectivity, bool) or connectivity not in (1, 2):
             raise ValueError(f"connectivity must be 1 or 2, got {connectivity!r}")
-        if connectivity == 1:
-            structure = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.int8)
+        if is_periodic:
+            lbl_comp, parent, n_unique = _periodic_union_find_components(
+                lbl_xy != 0, connectivity == 2
+            )
+            if n_unique == 0:
+                return _pack_label_results(
+                    np.empty(0, dtype=np.int64), [], return_format, max_s, wanted
+                )
+            comp_raw = parent[lbl_comp]
+            roots = np.unique(comp_raw)
+            roots = roots[roots > 0]
+            n_autolabeled = int(roots.size)
+            remap = np.zeros(int(parent.max()) + 1, dtype=np.intp)
+            remap[roots] = np.arange(1, n_autolabeled + 1, dtype=np.intp)
+            lbl_xy = remap[comp_raw]
         else:
-            structure = np.ones((3, 3), dtype=np.int8)
-        lbl, n_autolabeled = _ndimage_label(lbl != 0, structure=structure)
-
-    # Work internally in (x, y) order so _marching_squares_imt runs directly
-    lbl_xy = lbl if xy_order else lbl.T
-    nx, ny = lbl_xy.shape
+            if connectivity == 1:
+                structure = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.int8)
+            else:
+                structure = np.ones((3, 3), dtype=np.int8)
+            lbl_xy, n_autolabeled = _ndimage_label(lbl_xy != 0, structure=structure)
 
     if n_autolabeled is not None:
         if n_autolabeled == 0:
-            return {}
+            return _pack_label_results(
+                np.empty(0, dtype=np.int64), [], return_format, max_s, wanted
+            )
         slices = _ndimage_find_objects(lbl_xy)
         unique_labels = np.arange(1, n_autolabeled + 1, dtype=np.intp)
         x_min = np.array([sl[0].start for sl in slices], dtype=np.intp)
@@ -2464,7 +3043,9 @@ def imt_label_image(
     else:
         nz_x, nz_y = np.nonzero(lbl_xy)
         if nz_x.size == 0:
-            return {}
+            return _pack_label_results(
+                np.empty(0, dtype=np.int64), [], return_format, max_s, wanted
+            )
 
         nz_vals = lbl_xy[nz_x, nz_y]
         unique_labels, inv = np.unique(nz_vals, return_inverse=True)
@@ -2480,45 +3061,185 @@ def imt_label_image(
         np.minimum.at(y_min, inv, nz_y)
         np.maximum.at(y_max, inv, nz_y)
 
-    can_crop = level > 0.0
-    results = {}
-    for k in range(n_lab):
-        lab_int = int(unique_labels[k])
-        if can_crop:
-            if pad:
-                crop = (
-                    lbl_xy[x_min[k]:x_max[k] + 1, y_min[k]:y_max[k] + 1] == lab_int
-                ).astype(np.float64)
-                crop = np.pad(crop, ((1, 1), (1, 1)), mode='constant', constant_values=0.0)
-                origin_xy = ((int(x_min[k]) - 1) * dx, (int(y_min[k]) - 1) * dy)
-            else:
-                xs = max(0, int(x_min[k]) - 1)
-                xe = min(nx, int(x_max[k]) + 2)
-                ys = max(0, int(y_min[k]) - 1)
-                ye = min(ny, int(y_max[k]) + 2)
-                crop = (lbl_xy[xs:xe, ys:ye] == lab_int).astype(np.float64)
-                origin_xy = (xs * dx, ys * dy)
-        else:
-            full_mask = (lbl_xy == lab_int).astype(np.float64)
-            crop = (
-                np.pad(full_mask, ((1, 1), (1, 1)), mode='constant', constant_values=0.0)
-                if pad else full_mask
+    eff_level = 0.5 if is_regular else level
+    can_single_pass = (
+        (smooth_mode is None)
+        and (0.0 < eff_level < 1.0)
+        and not bool(wanted & _FALLBACK_ONLY_KEYS)
+    )
+
+    if can_single_pass:
+        if is_periodic:
+            work_lbl = np.pad(lbl_xy, ((0, 1), (0, 1)), mode='wrap') if lbl_xy.size > 0 else lbl_xy
+            origin_lbl = (0.0, 0.0)
+        elif eff_pad:
+            work_lbl = (
+                np.pad(lbl_xy, ((1, 1), (1, 1)), mode='constant', constant_values=0)
+                if lbl_xy.size > 0 else lbl_xy
             )
-            origin_xy = (-dx, -dy) if pad else (0.0, 0.0)
+            origin_lbl = (-dx, -dy)
+        else:
+            work_lbl = lbl_xy
+            origin_lbl = (0.0, 0.0)
+
+        return _imt_label_image_single_pass(
+            work_lbl=work_lbl,
+            origin_lbl=origin_lbl,
+            unique_labels=unique_labels,
+            x_min=x_min,
+            x_max=x_max,
+            y_min=y_min,
+            y_max=y_max,
+            n_autolabeled=n_autolabeled,
+            eff_level=eff_level,
+            dx=dx,
+            dy=dy,
+            connect_black=connect_black,
+            max_s=max_s,
+            wanted=wanted,
+            is_default_imt=is_default_imt,
+            center_mode=center_mode,
+            center_arr=center_arr,
+            return_format=return_format,
+        )
+
+    # Per-label tight-bbox path (used for smooth anti-aliasing, curvature/components/holes, or extreme levels)
+    can_crop = (level > 0.0) or (smooth_mode is not None)
+    smooth_pad = (
+        max(4, int(np.ceil(3.0 * eff_sigma)) + (2 if smooth_mode == 'sdf' else 1))
+        if smooth_mode is not None else 0
+    )
+
+    def _eval_one(k):
+        lab_int = int(unique_labels[k])
+        is_per_k = False
+
+        if smooth_mode is not None:
+            if is_periodic:
+                if (
+                    int(x_min[k]) >= smooth_pad
+                    and int(x_max[k]) <= nx - 1 - smooth_pad
+                    and int(y_min[k]) >= smooth_pad
+                    and int(y_max[k]) <= ny - 1 - smooth_pad
+                ):
+                    xs = int(x_min[k]) - smooth_pad
+                    xe = int(x_max[k]) + smooth_pad + 1
+                    ys = int(y_min[k]) - smooth_pad
+                    ye = int(y_max[k]) + smooth_pad + 1
+                    crop_b = lbl_xy[xs:xe, ys:ye] == lab_int
+                    crop_f, thr_k = _smooth_binary_mask_and_level(
+                        crop_b, smooth_mode, eff_sigma, level, dx, dy
+                    )
+                    origin_xy = (xs * dx, ys * dy)
+                else:
+                    full_b = lbl_xy == lab_int
+                    padded_b = np.pad(
+                        full_b, ((smooth_pad, smooth_pad), (smooth_pad, smooth_pad)), mode='wrap'
+                    )
+                    field_p, thr_k = _smooth_binary_mask_and_level(
+                        padded_b, smooth_mode, eff_sigma, level, dx, dy
+                    )
+                    field_dom = field_p[smooth_pad:smooth_pad + nx, smooth_pad:smooth_pad + ny]
+                    crop_f = np.pad(field_dom, ((0, 1), (0, 1)), mode='wrap')
+                    origin_xy = (0.0, 0.0)
+                    is_per_k = True
+            elif eff_pad:
+                crop_b = lbl_xy[x_min[k]:x_max[k] + 1, y_min[k]:y_max[k] + 1] == lab_int
+                crop_b = np.pad(
+                    crop_b,
+                    ((smooth_pad, smooth_pad), (smooth_pad, smooth_pad)),
+                    mode='constant',
+                    constant_values=False,
+                )
+                crop_f, thr_k = _smooth_binary_mask_and_level(
+                    crop_b, smooth_mode, eff_sigma, level, dx, dy
+                )
+                origin_xy = ((int(x_min[k]) - smooth_pad) * dx, (int(y_min[k]) - smooth_pad) * dy)
+            else:
+                xs = max(0, int(x_min[k]) - smooth_pad)
+                xe = min(nx, int(x_max[k]) + smooth_pad + 1)
+                ys = max(0, int(y_min[k]) - smooth_pad)
+                ye = min(ny, int(y_max[k]) + smooth_pad + 1)
+                crop_b = lbl_xy[xs:xe, ys:ye] == lab_int
+                if smooth_mode == 'gaussian':
+                    crop_f = _ndimage_gaussian_filter(
+                        crop_b.astype(np.float64),
+                        sigma=(eff_sigma, eff_sigma),
+                        mode='nearest',
+                    )
+                    thr_k = float(level)
+                else:
+                    crop_f, thr_k = _smooth_binary_mask_and_level(
+                        crop_b, smooth_mode, eff_sigma, level, dx, dy
+                    )
+                origin_xy = (xs * dx, ys * dy)
+            is_reg_k = is_regular and smooth_mode is None
+        else:
+            thr_k = level
+            is_reg_k = is_regular
+            if is_periodic:
+                if (
+                    can_crop
+                    and int(x_min[k]) >= 1
+                    and int(x_max[k]) <= nx - 2
+                    and int(y_min[k]) >= 1
+                    and int(y_max[k]) <= ny - 2
+                ):
+                    xs = int(x_min[k]) - 1
+                    xe = int(x_max[k]) + 2
+                    ys = int(y_min[k]) - 1
+                    ye = int(y_max[k]) + 2
+                    crop_f = (lbl_xy[xs:xe, ys:ye] == lab_int).astype(np.float64)
+                    origin_xy = (xs * dx, ys * dy)
+                else:
+                    full_mask = (lbl_xy == lab_int).astype(np.float64)
+                    crop_f = (
+                        np.pad(full_mask, ((0, 1), (0, 1)), mode='wrap')
+                        if full_mask.size > 0 else full_mask
+                    )
+                    origin_xy = (0.0, 0.0)
+                    is_per_k = True
+            elif can_crop:
+                if eff_pad:
+                    crop_f = (
+                        lbl_xy[x_min[k]:x_max[k] + 1, y_min[k]:y_max[k] + 1] == lab_int
+                    ).astype(np.float64)
+                    crop_f = np.pad(crop_f, ((1, 1), (1, 1)), mode='constant', constant_values=0.0)
+                    origin_xy = ((int(x_min[k]) - 1) * dx, (int(y_min[k]) - 1) * dy)
+                else:
+                    xs = max(0, int(x_min[k]) - 1)
+                    xe = min(nx, int(x_max[k]) + 2)
+                    ys = max(0, int(y_min[k]) - 1)
+                    ye = min(ny, int(y_max[k]) + 2)
+                    crop_f = (lbl_xy[xs:xe, ys:ye] == lab_int).astype(np.float64)
+                    origin_xy = (xs * dx, ys * dy)
+            else:
+                full_mask = (lbl_xy == lab_int).astype(np.float64)
+                crop_f = (
+                    np.pad(full_mask, ((1, 1), (1, 1)), mode='constant', constant_values=0.0)
+                    if eff_pad else full_mask
+                )
+                origin_xy = (-dx, -dy) if eff_pad else (0.0, 0.0)
 
         if is_default_imt:
             area, perimeter, psi = _marching_squares_imt(
-                crop, level, dx, dy, is_regular, False, connect_black, max_s
+                crop_f, thr_k, dx, dy, is_reg_k, False, connect_black, max_s
             )
-            results[lab_int] = _finalize_single_result(area, perimeter, psi)
-        else:
-            results[lab_int] = _marching_squares_extended(
-                crop, level, dx, dy, is_regular, False, connect_black, max_s,
-                wanted=wanted, center_mode=center_mode, center_arr=center_arr,
-                origin_xy=origin_xy, is_periodic=False,
-            )
+            return _finalize_single_result(area, perimeter, psi)
+        return _marching_squares_extended(
+            crop_f, thr_k, dx, dy, is_reg_k, False, connect_black, max_s,
+            wanted=wanted, center_mode=center_mode, center_arr=center_arr,
+            origin_xy=origin_xy, is_periodic=is_per_k,
+        )
 
-    return results
+    if eff_jobs > 1 and n_lab > 1:
+        with ThreadPoolExecutor(max_workers=min(eff_jobs, n_lab)) as executor:
+            items = list(executor.map(_eval_one, range(n_lab)))
+    else:
+        items = [_eval_one(k) for k in range(n_lab)]
+
+    return _pack_label_results(unique_labels, items, return_format, max_s, wanted)
+
 
 
 def imt_pointpattern(
