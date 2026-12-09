@@ -205,8 +205,9 @@ print(poly["area"], poly["perimeter"], poly["w102_beta"], poly["q"][2])
 #    pass xy_order=True for papaya2's native (x, y) convention
 res = pk.imt_image(image, threshold=0.5, spacing=(1.0, 1.0), boundary=0.0)
 
-# 3. 2D integer or boolean label image (tight bbox crop per label; optional autolabel=True)
+# 3. 2D integer or boolean label image (single-pass vectorized or cropped, optional autolabel=True)
 per_obj = pk.imt_label_image(mask, autolabel=True, connectivity=1)
+cols = pk.imt_label_image(mask, return_format="arrays", smooth="gaussian", n_jobs=1)
 
 # 4. Per-pixel Minkowski map (sums directly to res["psi"][s])
 psi2_map = pk.minkowski_map(image, threshold=0.5, s=2, boundary=0.0)
@@ -215,7 +216,7 @@ psi2_map = pk.minkowski_map(image, threshold=0.5, s=2, boundary=0.0)
 vor = pk.imt_pointpattern(seeds, box=(10.0, 10.0))
 ```
 
-Each IMT function returns `area`, `perimeter`, `isoper` ($4\pi A / P^2$), `w102_beta` ($\beta_1^{0,2} = (1 - q_2)/(1 + q_2)$, matching 3D `w102_beta` and papaya2's `beta102`), complex moments `psi[0..max_s]`, and rotation-invariant magnitudes `q[0..max_s]` by default (`compute='imt'`). Pass `compute='all'` (or presets `'topology'`, `'moments'`, `'curvature'`, `'bispectrum'`, or an explicit list of names) to also compute 2D topology (`euler`, `w200`, `num_components`, `num_holes`), position-weighted 2D tensors (`w010..w220`, `w102`, eigensystems, `*_beta`, `*_trace`, `*_trace_ratio`, centroid offsets, principal-axis alignment), absolute-curvature-weighted IMTs (`psi_curv`, `q_curv`, `total_abs_curvature`, `ruffling_index`), and the selective $O(\text{max\_s})$ IMT bispectrum & chirality invariants (`bispectrum`, `bispectrum_even_odd`, `bispectrum_centroid`, `bispectrum_curv`, `bispectrum_w020`, `chirality`, `chirality_index`).
+Each IMT function returns `area`, `perimeter`, `isoper` ($4\pi A / P^2$), `w102_beta` ($\beta_1^{0,2} = (1 - q_2)/(1 + q_2)$, matching 3D `w102_beta` and papaya2's `beta102`), complex moments `psi[0..max_s]`, and rotation-invariant magnitudes `q[0..max_s]` by default (`compute='imt'`). Pass `compute='all'` (or presets `'topology'`, `'moments'`, `'curvature'`, `'bispectrum'`, or an explicit list of names) to also compute 2D topology (`euler`, `w200`, `num_components`, `num_holes`), position-weighted 2D tensors (`w010..w220`, `w102`, eigensystems, `*_beta`, `*_trace`, `*_trace_ratio`, centroid offsets, principal-axis alignment), absolute-curvature-weighted IMTs (`psi_curv`, `q_curv`, `total_abs_curvature`, `ruffling_index`), and the selective $O(\text{max\_s})$ IMT bispectrum & chirality invariants (`bispectrum`, `bispectrum_even_odd`, `bispectrum_centroid`, `bispectrum_curv`, `bispectrum_w020`, `chirality`, `chirality_index`). For large multi-label segmentation masks, `imt_label_image()` uses a fast single-pass `np.bincount` marching-squares path and supports `return_format='arrays'` (`dict[str, 1D ndarray]`) or `'table'` (structured NumPy array), `boundary='periodic'` (including periodic `autolabel=True`), `smooth='gaussian' | 'sdf'` contour anti-aliasing, and `n_jobs` parallelism.
 
 `minkowski_map()` computes the **spatially resolved Minkowski map** — a 2D complex array storing the local boundary contribution $\psi_s$ in each $2 \times 2$ pixel neighborhood (with $s = 0$ giving local contour length and $s \ge 2$ encoding local $s$-fold boundary orientation and anisotropy). By additivity, summing `minkowski_map(..., s=s)` over the entire image equals `imt_image(...)["psi"][s]`; summing or smoothing over local windows yields spatially resolved orientation and anisotropy fields across a tissue or porous medium.
 
