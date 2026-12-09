@@ -192,6 +192,21 @@ _AREA_W_DISC = _AREA_W_CONN.copy()
 _AREA_W_DISC[6] = [0, 0, 1, 1, 0, 0, 0]   # 6 (disconnect fg): a_nw + a_se
 _AREA_W_DISC[9] = [0, 1, 0, 0, 1, 0, 0]   # 9 (disconnect fg): a_sw + a_ne
 
+# Euler characteristic contribution per 2x2 cell in the 16 marching-squares cases.
+# Saddle cases 6 and 9 depend on `disconnect_fg`:
+#   - connected fg (`disconnect_fg=False`): -0.5 (joins two corners, creating a saddle)
+#   - disconnected fg (`disconnect_fg=True`): +0.5 (two separate convex corners)
+_EULER_CONN = np.array([
+    0.0,   0.25,  0.25,  0.0,
+    0.25,  0.0,  -0.5,  -0.25,
+    0.25, -0.5,   0.0,  -0.25,
+    0.0,  -0.25, -0.25,  0.0,
+], dtype=np.float64)
+
+_EULER_DISC = _EULER_CONN.copy()
+_EULER_DISC[6] = 0.5
+_EULER_DISC[9] = 0.5
+
 
 # ---------------------------------------------------------------------------
 # Internal validation & result helpers
@@ -315,6 +330,279 @@ def _prepare_image_xy(image, boundary, xy_order):
     return np.pad(arr_xy, ((1, 1), (1, 1)), mode='constant', constant_values=pad_val)
 
 
+# ---------------------------------------------------------------------------
+# Compute-option, centering, and derived-invariant specifications (#182)
+# ---------------------------------------------------------------------------
+
+_IMT_KEYS = (
+    'area',
+    'perimeter',
+    'w102_beta',
+    'isoper',
+    'psi',
+    'q',
+)
+
+_TOPOLOGY_KEYS = (
+    'euler',
+    'w200',
+    'num_components',
+    'num_holes',
+)
+
+_MOMENTS_KEYS = (
+    'w000', 'w100', 'w200',
+    'w010', 'w110', 'w210',
+    'w020', 'w120', 'w220', 'w102',
+    'w020_beta', 'w120_beta', 'w220_beta', 'w102_beta',
+    'w020_trace', 'w120_trace', 'w220_trace', 'w102_trace',
+    'w020_trace_ratio', 'w120_trace_ratio', 'w220_trace_ratio',
+    'centroid_offset_10', 'centroid_offset_20', 'centroid_offset_21',
+    'w020_w102_angle', 'w020_w102_align',
+)
+
+_CURVATURE_KEYS = (
+    'psi_curv',
+    'q_curv',
+    'total_abs_curvature',
+    'ruffling_index',
+)
+
+_BISPECTRUM_KEYS = (
+    'bispectrum',
+    'bispectrum_even_odd',
+    'bispectrum_centroid',
+    'bispectrum_centroid_odd',
+    'bispectrum_curv',
+    'bispectrum_w020',
+    'chirality',
+    'chirality_index',
+)
+
+_RANK2_2D = ('w020', 'w120', 'w220', 'w102')
+
+_ALL_2D_KEYS = (
+    set(_IMT_KEYS)
+    | set(_TOPOLOGY_KEYS)
+    | set(_MOMENTS_KEYS)
+    | set(_CURVATURE_KEYS)
+    | set(_BISPECTRUM_KEYS)
+)
+
+_PRESETS_2D = {
+    'imt': set(_IMT_KEYS),
+    'topology': set(_TOPOLOGY_KEYS),
+    'moments': set(_MOMENTS_KEYS),
+    'curvature': set(_CURVATURE_KEYS),
+    'bispectrum': set(_BISPECTRUM_KEYS),
+    'all': set(_ALL_2D_KEYS),
+}
+
+# Unambiguous preset names allowed inside list/tuple/set compute specs
+_LIST_PRESETS_2D = {k: v for k, v in _PRESETS_2D.items() if k not in _ALL_2D_KEYS}
+
+
+def _parse_compute_2d(compute):
+    """Parse ``compute`` option into ``(wanted_set, is_default_imt)``."""
+    if isinstance(compute, str):
+        if compute not in _PRESETS_2D:
+            raise ValueError(
+                f"Unknown compute preset: {compute!r}. "
+                f"Valid presets: {sorted(_PRESETS_2D)}"
+            )
+        return set(_PRESETS_2D[compute]), compute == 'imt'
+
+    try:
+        items = list(compute)
+    except TypeError as exc:
+        raise ValueError(
+            f"compute must be a preset string or sequence of names, got {compute!r}"
+        ) from exc
+
+    wanted = set()
+    unknown = []
+    for item in items:
+        if not isinstance(item, str):
+            unknown.append(item)
+        elif item in _ALL_2D_KEYS:
+            wanted.add(item)
+        elif item in _LIST_PRESETS_2D:
+            wanted.update(_LIST_PRESETS_2D[item])
+        else:
+            unknown.append(item)
+
+    if unknown:
+        raise ValueError(
+            f"Unknown compute names: {unknown!r}. "
+            f"Valid names: {sorted(_ALL_2D_KEYS)}"
+        )
+
+    is_default_imt = wanted == set(_IMT_KEYS)
+    return wanted, is_default_imt
+
+
+def _parse_center_2d(center):
+    """Validate and normalize ``center`` argument for position-weighted 2D tensors."""
+    if center is None:
+        return 'origin', None
+    if isinstance(center, str):
+        if center in ('reference_centroid', 'centroid_area'):
+            return center, None
+        raise ValueError(
+            f"center must be 'reference_centroid', 'centroid_area', None, or a (2,) array; "
+            f"got {center!r}"
+        )
+    if isinstance(center, bool):
+        raise ValueError(
+            f"center must be 'reference_centroid', 'centroid_area', None, or a (2,) array; "
+            f"got {center!r}"
+        )
+    raw = np.asarray(center)
+    if raw.dtype == np.bool_:
+        raise ValueError(
+            f"center must be 'reference_centroid', 'centroid_area', None, or a (2,) array; "
+            f"got {center!r}"
+        )
+    try:
+        arr = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"center must be 'reference_centroid', 'centroid_area', None, or a (2,) array; "
+            f"got {center!r}"
+        ) from exc
+    if arr.shape != (2,):
+        raise ValueError(f"center must be a (2,) array, got shape {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"center coordinates must be finite, got {arr!r}")
+    return 'explicit', arr
+
+
+def _compute_2d_eigensystem(mat):
+    """Return ``(eigvals, eigvecs)`` sorted by ascending ``|lambda|``."""
+    if not np.all(np.isfinite(mat)):
+        return np.full(2, np.nan, dtype=np.float64), np.full((2, 2), np.nan, dtype=np.float64)
+    eigvals, eigvecs = np.linalg.eigh(mat)
+    order = np.argsort(np.abs(eigvals))
+    eigvals = eigvals[order].astype(np.float64, copy=False)
+    eigvecs = eigvecs[:, order].astype(np.float64, copy=False)
+    # Canonicalize eigenvector sign for deterministic orientation
+    for k in range(2):
+        if eigvecs[0, k] < -1e-15 or (abs(eigvecs[0, k]) <= 1e-15 and eigvecs[1, k] < 0.0):
+            eigvecs[:, k] = -eigvecs[:, k]
+    return eigvals, eigvecs
+
+
+def _shift_moments(w0, w1, w2, shift):
+    """Apply parallel-axis shift ``r' = r + shift`` to ``(w0, w1, w2)``."""
+    dx, dy = float(shift[0]), float(shift[1])
+    w1_out = np.array([w1[0] + w0 * dx, w1[1] + w0 * dy], dtype=np.float64)
+    w2_out = np.array(
+        [
+            [
+                w2[0, 0] + 2.0 * dx * w1[0] + w0 * dx * dx,
+                w2[0, 1] + dx * w1[1] + dy * w1[0] + w0 * dx * dy,
+            ],
+            [
+                w2[1, 0] + dx * w1[1] + dy * w1[0] + w0 * dx * dy,
+                w2[1, 1] + 2.0 * dy * w1[1] + w0 * dy * dy,
+            ],
+        ],
+        dtype=np.float64,
+    )
+    return w1_out, w2_out
+
+
+def _moments_from_closed_segments(x0, y0, x1, y1):
+    """Compute ``(w0, w1, w2)`` via Green's theorem on CCW closed segments."""
+    if x0.size == 0:
+        return 0.0, np.zeros(2, dtype=np.float64), np.zeros((2, 2), dtype=np.float64)
+    c = x0 * y1 - x1 * y0
+    w0 = 0.5 * float(np.sum(c))
+    w1 = np.array(
+        [
+            float(np.sum(c * (x0 + x1))) / 6.0,
+            float(np.sum(c * (y0 + y1))) / 6.0,
+        ],
+        dtype=np.float64,
+    )
+    w2_xx = float(np.sum(c * (x0 * x0 + x0 * x1 + x1 * x1))) / 12.0
+    w2_yy = float(np.sum(c * (y0 * y0 + y0 * y1 + y1 * y1))) / 12.0
+    w2_xy = float(np.sum(c * (2.0 * x0 * y0 + x0 * y1 + x1 * y0 + 2.0 * x1 * y1))) / 24.0
+    w2 = np.array([[w2_xx, w2_xy], [w2_xy, w2_yy]], dtype=np.float64)
+    return w0, w1, w2
+
+
+def _moments_from_contour_segments(x0, y0, x1, y1, p):
+    """Compute 2D Hadwiger perimeter moments ``(w100, w110, w120)`` (1/2 prefactor)."""
+    if x0.size == 0:
+        return 0.0, np.zeros(2, dtype=np.float64), np.zeros((2, 2), dtype=np.float64)
+    w100 = 0.5 * float(np.sum(p))
+    w110 = 0.25 * np.array(
+        [
+            float(np.sum(p * (x0 + x1))),
+            float(np.sum(p * (y0 + y1))),
+        ],
+        dtype=np.float64,
+    )
+    w120_xx = float(np.sum(p * (x0 * x0 + x0 * x1 + x1 * x1))) / 6.0
+    w120_yy = float(np.sum(p * (y0 * y0 + y0 * y1 + y1 * y1))) / 6.0
+    w120_xy = float(
+        np.sum(p * (x0 * y0 + 0.5 * (x0 * y1 + x1 * y0) + x1 * y1))
+    ) / 6.0
+    w120 = np.array([[w120_xx, w120_xy], [w120_xy, w120_yy]], dtype=np.float64)
+    return w100, w110, w120
+
+
+def _curvature_and_moments_from_vertices(vx, vy, n_in, n_out, max_s, need_curv_imt, need_w2_moments):
+    """Compute curvature moments ``(w210, w220)``, ``total_abs_curvature``, and ``psi_curv``."""
+    n_v = vx.size
+    psi_curv = np.zeros(max_s + 1, dtype=np.complex128) if need_curv_imt else None
+    if n_v == 0:
+        return (
+            np.zeros(2, dtype=np.float64),
+            np.zeros((2, 2), dtype=np.float64),
+            0.0,
+            psi_curv,
+        )
+
+    cross = n_in.real * n_out.imag - n_in.imag * n_out.real
+    dot = n_in.real * n_out.real + n_in.imag * n_out.imag
+    alpha = np.arctan2(cross, dot)
+    total_abs = float(np.sum(np.abs(alpha)))
+
+    if need_w2_moments:
+        w210 = 0.5 * np.array(
+            [float(np.sum(alpha * vx)), float(np.sum(alpha * vy))],
+            dtype=np.float64,
+        )
+        axx = alpha * vx * vx
+        ayy = alpha * vy * vy
+        axy = alpha * vx * vy
+        w220 = 0.5 * np.array(
+            [
+                [float(np.sum(axx)), float(np.sum(axy))],
+                [float(np.sum(axy)), float(np.sum(ayy))],
+            ],
+            dtype=np.float64,
+        )
+    else:
+        w210 = np.zeros(2, dtype=np.float64)
+        w220 = np.zeros((2, 2), dtype=np.float64)
+
+    if need_curv_imt:
+        psi_curv[0] = total_abs
+        if max_s >= 1:
+            phi_mid = np.angle(n_in) + 0.5 * alpha
+            abs_alpha = np.abs(alpha)
+            s_vals = np.arange(1, max_s + 1, dtype=np.float64)[:, None]
+            # integral over corner arc of |kappa| * exp(i * s * phi) dl
+            # = |alpha| * sinc(s * alpha / (2*pi)) * exp(i * s * phi_mid)
+            weights = abs_alpha[None, :] * np.sinc((s_vals * alpha[None, :]) / (2.0 * np.pi))
+            psi_curv[1:] = np.sum(weights * np.exp(1j * s_vals * phi_mid[None, :]), axis=1)
+
+    return w210, w220, total_abs, psi_curv
+
+
 def _finalize_single_result(area, perimeter, psi):
     """Build standard single-object IMT result dict from (area, perimeter, psi)."""
     max_s = psi.size - 1
@@ -337,6 +625,295 @@ def _finalize_single_result(area, perimeter, psi):
         'psi': psi,
         'q': q,
     }
+
+
+def _finalize_extended_result(
+    *,
+    wanted,
+    center_mode,
+    center_arr,
+    max_s,
+    area,
+    perimeter,
+    psi,
+    euler,
+    num_components,
+    num_holes,
+    anchor_xy,
+    w010_loc,
+    w020_loc,
+    w100,
+    w110_loc,
+    w120_loc,
+    w200,
+    w210_loc,
+    w220_loc,
+    total_abs_curvature,
+    psi_curv,
+):
+    """Assemble full requested 2D Minkowski tensor dictionary for one body."""
+    base = _finalize_single_result(area, perimeter, psi)
+    out = {}
+    for k in _IMT_KEYS:
+        if k in wanted:
+            out[k] = base[k]
+
+    eps = 1e-12
+    w000 = float(area)
+    w100 = float(w100)
+    w200 = float(w200)
+
+    if 'w000' in wanted:
+        out['w000'] = w000
+    if 'w100' in wanted:
+        out['w100'] = w100
+    if 'euler' in wanted:
+        out['euler'] = float(euler)
+    if 'w200' in wanted:
+        out['w200'] = w200
+    if 'num_components' in wanted:
+        out['num_components'] = int(num_components)
+    if 'num_holes' in wanted:
+        out['num_holes'] = int(num_holes)
+
+    # Local Minkowski centroids (relative to anchor_xy) and world centroids
+    c0_loc = w010_loc / w000 if abs(w000) >= eps else None
+    c1_loc = w110_loc / w100 if abs(w100) >= eps else None
+    c2_loc = w210_loc / w200 if abs(w200) >= eps else None
+
+    c0_world = (anchor_xy + c0_loc) if c0_loc is not None else None
+    c1_world = (anchor_xy + c1_loc) if c1_loc is not None else None
+    c2_world = (anchor_xy + c2_loc) if c2_loc is not None else None
+
+    # Central w020 (computed in anchor-local coordinates for translation invariance)
+    if c0_loc is not None:
+        _, w020_central = _shift_moments(w000, w010_loc, w020_loc, -c0_loc)
+    else:
+        w020_central = w020_loc.copy()
+
+    # Vectors and rank-2 position tensors under requested centering mode
+    if center_mode == 'reference_centroid':
+        vec_shift = anchor_xy
+        w010_out, _ = _shift_moments(w000, w010_loc, w020_loc, vec_shift)
+        w110_out, _ = _shift_moments(w100, w110_loc, w120_loc, vec_shift)
+        w210_out, _ = _shift_moments(w200, w210_loc, w220_loc, vec_shift)
+
+        w020_out = w020_central
+        if c1_loc is not None:
+            _, w120_out = _shift_moments(w100, w110_loc, w120_loc, -c1_loc)
+        else:
+            _, w120_out = _shift_moments(w100, w110_loc, w120_loc, anchor_xy)
+
+        ref2_loc = c2_loc if c2_loc is not None else c0_loc
+        if ref2_loc is not None:
+            _, w220_out = _shift_moments(w200, w210_loc, w220_loc, -ref2_loc)
+        else:
+            _, w220_out = _shift_moments(w200, w210_loc, w220_loc, anchor_xy)
+    elif center_mode == 'centroid_area':
+        ref_loc = c0_loc if c0_loc is not None else (c1_loc if c1_loc is not None else -anchor_xy)
+        shift = -ref_loc
+        w010_out, w020_out = _shift_moments(w000, w010_loc, w020_loc, shift)
+        w110_out, w120_out = _shift_moments(w100, w110_loc, w120_loc, shift)
+        w210_out, w220_out = _shift_moments(w200, w210_loc, w220_loc, shift)
+    else:
+        target = np.zeros(2, dtype=np.float64) if center_mode == 'origin' else center_arr
+        shift = anchor_xy - target
+        w010_out, w020_out = _shift_moments(w000, w010_loc, w020_loc, shift)
+        w110_out, w120_out = _shift_moments(w100, w110_loc, w120_loc, shift)
+        w210_out, w220_out = _shift_moments(w200, w210_loc, w220_loc, shift)
+
+    if 'w010' in wanted:
+        out['w010'] = w010_out
+    if 'w110' in wanted:
+        out['w110'] = w110_out
+    if 'w210' in wanted:
+        out['w210'] = w210_out
+
+    # Rank-2 w102 matrix from psi[0], psi[2]
+    if max_s >= 2 and perimeter > 0.0:
+        psi0 = float(psi[0].real)
+        psi2 = psi[2]
+        w102_out = 0.25 * np.array(
+            [
+                [psi0 + float(psi2.real), float(psi2.imag)],
+                [float(psi2.imag), psi0 - float(psi2.real)],
+            ],
+            dtype=np.float64,
+        )
+    elif max_s >= 2 and perimeter == 0.0:
+        w102_out = np.zeros((2, 2), dtype=np.float64)
+    else:
+        w102_out = np.full((2, 2), np.nan, dtype=np.float64)
+
+    mats = {
+        'w020': w020_out,
+        'w120': w120_out,
+        'w220': w220_out,
+        'w102': w102_out,
+    }
+    denoms = {
+        'w020': w000,
+        'w120': w100,
+        'w220': w200,
+    }
+
+    need_align = ('w020_w102_angle' in wanted) or ('w020_w102_align' in wanted)
+    eigcache = {}
+    for name in _RANK2_2D:
+        need_mat = name in wanted
+        need_beta = f'{name}_beta' in wanted
+        need_trace = f'{name}_trace' in wanted
+        need_ratio = f'{name}_trace_ratio' in wanted
+        need_eig = need_mat or need_beta or (need_align and name in ('w020', 'w102'))
+
+        mat = mats[name]
+        if need_mat:
+            out[name] = mat
+
+        if need_eig:
+            evals, evecs = _compute_2d_eigensystem(mat)
+            eigcache[name] = (evals, evecs)
+            if need_mat:
+                out[f'{name}_eigvals'] = evals
+                out[f'{name}_eigvecs'] = evecs
+            if need_beta and name != 'w102':
+                if not np.all(np.isfinite(evals)):
+                    out[f'{name}_beta'] = float('nan')
+                else:
+                    abs_e = np.abs(evals)
+                    max_e = float(abs_e[1])
+                    out[f'{name}_beta'] = float(abs_e[0] / max_e) if max_e >= eps else float('nan')
+
+        if need_trace:
+            out[f'{name}_trace'] = float(mat[0, 0] + mat[1, 1])
+        if need_ratio and name in denoms:
+            denom = denoms[name]
+            tr = float(mat[0, 0] + mat[1, 1])
+            out[f'{name}_trace_ratio'] = float(tr / denom) if abs(denom) >= eps else float('nan')
+
+    # Centroid offsets normalized by sqrt(|A|) using anchor-local differences
+    sqrt_area = float(np.sqrt(abs(w000))) if abs(w000) >= eps else 0.0
+    if 'centroid_offset_10' in wanted:
+        if c0_loc is not None and c1_loc is not None and sqrt_area >= eps:
+            out['centroid_offset_10'] = float(np.linalg.norm(c1_loc - c0_loc) / sqrt_area)
+        else:
+            out['centroid_offset_10'] = float('nan')
+    if 'centroid_offset_20' in wanted:
+        if c0_loc is not None and c2_loc is not None and sqrt_area >= eps:
+            out['centroid_offset_20'] = float(np.linalg.norm(c2_loc - c0_loc) / sqrt_area)
+        else:
+            out['centroid_offset_20'] = float('nan')
+    if 'centroid_offset_21' in wanted:
+        if c1_loc is not None and c2_loc is not None and sqrt_area >= eps:
+            out['centroid_offset_21'] = float(np.linalg.norm(c2_loc - c1_loc) / sqrt_area)
+        else:
+            out['centroid_offset_21'] = float('nan')
+
+    # Principal-axis alignment between W_0^{2,0} (major axis) and W_1^{0,2} (minor normal axis)
+    if need_align:
+        ev0, vec0 = eigcache['w020']
+        ev1, vec1 = eigcache['w102']
+        abs0 = np.abs(ev0)
+        abs1 = np.abs(ev1)
+        iso0 = (not np.all(np.isfinite(abs0))) or abs0[1] < eps or (1.0 - abs0[0] / abs0[1]) < eps
+        iso1 = (not np.all(np.isfinite(abs1))) or abs1[1] < eps or (1.0 - abs1[0] / abs1[1]) < eps
+        if iso0 or iso1:
+            ang = float('nan')
+            aln = float('nan')
+        else:
+            dot = min(1.0, abs(float(np.dot(vec0[:, 1], vec1[:, 0]))))
+            ang = float(np.arccos(dot))
+            aln = float(2.0 * dot * dot - 1.0)
+        if 'w020_w102_angle' in wanted:
+            out['w020_w102_angle'] = ang
+        if 'w020_w102_align' in wanted:
+            out['w020_w102_align'] = aln
+
+    # Curvature & non-convexity
+    if 'psi_curv' in wanted:
+        out['psi_curv'] = psi_curv
+    if 'q_curv' in wanted:
+        c0 = float(psi_curv[0].real) if psi_curv is not None and psi_curv.size > 0 else 0.0
+        if c0 > 0.0:
+            qc = np.abs(psi_curv) / c0
+            qc[0] = 1.0
+        else:
+            qc = np.full(max_s + 1, np.nan, dtype=np.float64)
+        out['q_curv'] = qc
+    if 'total_abs_curvature' in wanted:
+        out['total_abs_curvature'] = float(total_abs_curvature)
+    if 'ruffling_index' in wanted:
+        if perimeter > 0.0 and total_abs_curvature > 0.0:
+            out['ruffling_index'] = float(total_abs_curvature / (2.0 * np.pi) - 1.0)
+        else:
+            out['ruffling_index'] = float('nan')
+
+    # Selective O(max_s) IMT bispectrum & chirality
+    if any(k in wanted for k in _BISPECTRUM_KEYS):
+        if perimeter > 0.0:
+            psi_hat = psi / perimeter
+        else:
+            psi_hat = np.zeros(max_s + 1, dtype=np.complex128)
+
+        if max_s >= 4:
+            # Anchored on psi_2 (NOT psi_1 == 0): psi_2 * psi_s * conj(psi_{s+2}) for s = 2..max_s-2
+            bisp = psi_hat[2] * psi_hat[2:max_s - 1] * np.conj(psi_hat[4:max_s + 1])
+        else:
+            bisp = np.empty(0, dtype=np.complex128)
+
+        if max_s >= 3:
+            bisp_eo = complex((psi_hat[2] ** 3) * (np.conj(psi_hat[3]) ** 2))
+        else:
+            bisp_eo = 0.0 + 0.0j
+
+        if c0_loc is not None and c1_loc is not None and sqrt_area >= eps:
+            diff_c = c1_loc - c0_loc
+            z10 = complex((diff_c[0] + 1j * diff_c[1]) / sqrt_area)
+        else:
+            z10 = 0.0 + 0.0j
+
+        bisp_cent = complex((z10 ** 2) * np.conj(psi_hat[2])) if max_s >= 2 else 0.0j
+        bisp_cent_odd = complex(z10 * psi_hat[2] * np.conj(psi_hat[3])) if max_s >= 3 else 0.0j
+
+        c0_norm = float(psi_curv[0].real) if psi_curv is not None and psi_curv.size > 0 else 0.0
+        psi_curv_hat = (psi_curv / c0_norm) if c0_norm > 0.0 else np.zeros(max_s + 1, dtype=np.complex128)
+        bisp_curv = (
+            psi_curv_hat[2:max_s + 1] * np.conj(psi_hat[2:max_s + 1])
+            if max_s >= 2 else np.empty(0, dtype=np.complex128)
+        )
+
+        tr_central = float(w020_central[0, 0] + w020_central[1, 1])
+        if abs(tr_central) >= eps and max_s >= 2:
+            z020 = complex(
+                ((w020_central[0, 0] - w020_central[1, 1]) + 2j * w020_central[0, 1])
+                / tr_central
+            )
+            bisp_w020 = complex(z020 * np.conj(psi_hat[2]))
+        else:
+            bisp_w020 = 0.0j
+
+        imag_terms = np.concatenate((bisp.imag, np.array([bisp_eo.imag], dtype=np.float64)))
+        chirality_val = float(np.sum(imag_terms))
+        chirality_idx = float(np.linalg.norm(imag_terms))
+
+        if 'bispectrum' in wanted:
+            out['bispectrum'] = bisp
+        if 'bispectrum_even_odd' in wanted:
+            out['bispectrum_even_odd'] = bisp_eo
+        if 'bispectrum_centroid' in wanted:
+            out['bispectrum_centroid'] = bisp_cent
+        if 'bispectrum_centroid_odd' in wanted:
+            out['bispectrum_centroid_odd'] = bisp_cent_odd
+        if 'bispectrum_curv' in wanted:
+            out['bispectrum_curv'] = bisp_curv
+        if 'bispectrum_w020' in wanted:
+            out['bispectrum_w020'] = bisp_w020
+        if 'chirality' in wanted:
+            out['chirality'] = chirality_val
+        if 'chirality_index' in wanted:
+            out['chirality_index'] = chirality_idx
+
+    return out
 
 
 def _accumulate_segments_psi(seg_dx, seg_dy, max_s):
@@ -386,12 +963,16 @@ def _segment_psi_s(seg_dx, seg_dy, s):
 # Core vectorized 2D marching squares engine
 # ---------------------------------------------------------------------------
 
-def _marching_squares_boundary_data(arr_xy, threshold, is_regular, analyze_black, connect_black):
+def _marching_squares_boundary_data(
+    arr_xy, threshold, is_regular, analyze_black, connect_black, return_work=False
+):
     """Extract boundary cell LUT indices, edge interpolants, and cell geometry.
 
     Returns
     -------
-    None if grid has no 2x2 neighborhoods or no boundary cells, along with bulk_area_cells.
+    None if grid has no 2x2 neighborhoods, else
+    ``(n_full, bdata_or_None, disconnect_fg, bmask)`` (plus ``work, eff_thr``
+    when ``return_work=True``).
     """
     nx, ny = arr_xy.shape
     if nx < 2 or ny < 2:
@@ -429,6 +1010,8 @@ def _marching_squares_boundary_data(arr_xy, threshold, is_regular, analyze_black
     n_full = int(np.count_nonzero(lut == 15))
     bmask = (lut != 0) & (lut != 15)
     if not np.any(bmask):
+        if return_work:
+            return (n_full, None, disconnect_fg, bmask, work, eff_thr)
         return (n_full, None, disconnect_fg, bmask)
 
     b_lut = lut[bmask]
@@ -462,7 +1045,10 @@ def _marching_squares_boundary_data(arr_xy, threshold, is_regular, analyze_black
     if np.any(c_right):
         t_right[c_right] = (eff_thr - b_lr[c_right]) / (b_ur[c_right] - b_lr[c_right])
 
-    return (n_full, (b_lut, t_low, t_up, t_left, t_right), disconnect_fg, bmask)
+    bdata = (b_lut, t_low, t_up, t_left, t_right)
+    if return_work:
+        return (n_full, bdata, disconnect_fg, bmask, work, eff_thr)
+    return (n_full, bdata, disconnect_fg, bmask)
 
 
 def _extract_boundary_segments(bdata, dx, dy, disconnect_fg):
@@ -502,6 +1088,385 @@ def _extract_boundary_segments(bdata, dx, dy, disconnect_fg):
         seg2_dx = seg2_dy = None
 
     return seg1_dx, seg1_dy, saddles, seg2_dx, seg2_dy
+
+
+def _side_closure_segments(xa, ya, xb, yb, fg_a, fg_b, val_a, val_b, eff_thr):
+    """Return CCW outer-domain closure segments ``(x0, y0, x1, y1)`` for one side."""
+    both = fg_a & fg_b
+    ab = fg_a & (~fg_b)
+    ba = (~fg_a) & fg_b
+    if not (np.any(both) or np.any(ab) or np.any(ba)):
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty, empty, empty
+
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    if np.any(both):
+        xs0.append(xa[both])
+        ys0.append(ya[both])
+        xs1.append(xb[both])
+        ys1.append(yb[both])
+    if np.any(ab):
+        t = (eff_thr - val_a[ab]) / (val_b[ab] - val_a[ab])
+        xs0.append(xa[ab])
+        ys0.append(ya[ab])
+        xs1.append(xa[ab] + t * (xb[ab] - xa[ab]))
+        ys1.append(ya[ab] + t * (yb[ab] - ya[ab]))
+    if np.any(ba):
+        t = (eff_thr - val_a[ba]) / (val_b[ba] - val_a[ba])
+        xs0.append(xa[ba] + t * (xb[ba] - xa[ba]))
+        ys0.append(ya[ba] + t * (yb[ba] - ya[ba]))
+        xs1.append(xb[ba])
+        ys1.append(yb[ba])
+
+    if len(xs0) == 1:
+        return xs0[0], ys0[0], xs1[0], ys1[0]
+    return (
+        np.concatenate(xs0),
+        np.concatenate(ys0),
+        np.concatenate(xs1),
+        np.concatenate(ys1),
+    )
+
+
+def _outer_closure_segments(work, eff_thr, analyze_black, dx, dy):
+    """Build CCW foreground closure segments on the outer boundary of ``work``."""
+    nx, ny = work.shape
+    ncx = nx - 1
+    ncy = ny - 1
+    fg = (work < eff_thr) if analyze_black else (work >= eff_thr)
+
+    # Side 1: bottom y = 0, x: 0 -> ncx*dx
+    ix = np.arange(ncx, dtype=np.float64) * dx
+    iy = np.arange(ncy, dtype=np.float64) * dy
+    z_x = np.zeros(ncx, dtype=np.float64)
+    z_y = np.zeros(ncy, dtype=np.float64)
+    xmax = np.full(ncy, ncx * dx, dtype=np.float64)
+    ymax = np.full(ncx, ncy * dy, dtype=np.float64)
+
+    b_x0, b_y0, b_x1, b_y1 = _side_closure_segments(
+        ix, z_x, ix + dx, z_x, fg[:-1, 0], fg[1:, 0], work[:-1, 0], work[1:, 0], eff_thr
+    )
+    r_x0, r_y0, r_x1, r_y1 = _side_closure_segments(
+        xmax, iy, xmax, iy + dy, fg[-1, :-1], fg[-1, 1:], work[-1, :-1], work[-1, 1:], eff_thr
+    )
+    t_x0, t_y0, t_x1, t_y1 = _side_closure_segments(
+        ix + dx, ymax, ix, ymax, fg[1:, -1], fg[:-1, -1], work[1:, -1], work[:-1, -1], eff_thr
+    )
+    l_x0, l_y0, l_x1, l_y1 = _side_closure_segments(
+        z_y, iy + dy, z_y, iy, fg[0, 1:], fg[0, :-1], work[0, 1:], work[0, :-1], eff_thr
+    )
+
+    return (
+        np.concatenate((b_x0, r_x0, t_x0, l_x0)),
+        np.concatenate((b_y0, r_y0, t_y0, l_y0)),
+        np.concatenate((b_x1, r_x1, t_x1, l_x1)),
+        np.concatenate((b_y1, r_y1, t_y1, l_y1)),
+    )
+
+
+def _periodic_union_find_components(mask, diag_conn):
+    """Count periodic connected components and return ``(lbl, parent)`` on a 2D bool mask."""
+    nx, ny = mask.shape
+    if nx == 0 or ny == 0:
+        return np.zeros((nx, ny), dtype=np.int32), np.zeros(1, dtype=np.intp), 0
+
+    struct = np.ones((3, 3), dtype=np.int8) if diag_conn else np.array(
+        [[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.int8
+    )
+    lbl, n_comp = _ndimage_label(mask, structure=struct)
+    if n_comp == 0:
+        return lbl, np.zeros(1, dtype=np.intp), 0
+
+    parent = np.arange(n_comp + 1, dtype=np.intp)
+
+    def _find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union_arrays(a, b):
+        valid = (a > 0) & (b > 0) & (a != b)
+        if not np.any(valid):
+            return
+        for u, v in zip(a[valid], b[valid]):
+            ru, rv = _find(int(u)), _find(int(v))
+            if ru != rv:
+                if ru < rv:
+                    parent[rv] = ru
+                else:
+                    parent[ru] = rv
+
+    # Horizontal seam x=0 <-> x=nx-1
+    _union_arrays(lbl[0, :], lbl[-1, :])
+    # Vertical seam y=0 <-> y=ny-1
+    _union_arrays(lbl[:, 0], lbl[:, -1])
+    if diag_conn:
+        _union_arrays(lbl[0, :-1], lbl[-1, 1:])
+        _union_arrays(lbl[0, 1:], lbl[-1, :-1])
+        _union_arrays(lbl[:-1, 0], lbl[1:, -1])
+        _union_arrays(lbl[1:, 0], lbl[:-1, -1])
+        for cx0, cy0, cx1, cy1 in [
+            (0, 0, nx - 1, ny - 1),
+            (0, ny - 1, nx - 1, 0),
+        ]:
+            u, v = int(lbl[cx0, cy0]), int(lbl[cx1, cy1])
+            if u > 0 and v > 0:
+                ru, rv = _find(u), _find(v)
+                if ru != rv:
+                    if ru < rv:
+                        parent[rv] = ru
+                    else:
+                        parent[ru] = rv
+
+    # Compress all parents to root
+    for idx in range(1, n_comp + 1):
+        parent[idx] = _find(idx)
+
+    n_unique = int(np.unique(parent[1:]).size)
+    return lbl, parent, n_unique
+
+
+def _count_periodic_holes(bg_mask, diag_conn):
+    """Count non-wrapping (contractible) holes in a periodic 2D background mask."""
+    from collections import deque
+
+    nx, ny = bg_mask.shape
+    if nx == 0 or ny == 0 or not np.any(bg_mask):
+        return 0
+
+    lbl, parent, _ = _periodic_union_find_components(bg_mask, diag_conn)
+    comp_id = parent[lbl]  # 0 for fg, root id >= 1 for each periodic bg component
+    roots = np.unique(comp_id)
+    roots = roots[roots > 0]
+    if roots.size == 0:
+        return 0
+
+    # Any component not touching the periodic boundary cannot wrap around the torus
+    seam_roots = set(np.unique(comp_id[0, :]).tolist())
+    seam_roots.update(np.unique(comp_id[-1, :]).tolist())
+    seam_roots.update(np.unique(comp_id[:, 0]).tolist())
+    seam_roots.update(np.unique(comp_id[:, -1]).tolist())
+    seam_roots.discard(0)
+
+    n_holes = int(roots.size - len(seam_roots))
+    if not seam_roots:
+        return n_holes
+
+    offsets = (
+        [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+        if diag_conn
+        else [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    )
+
+    # Check only seam-touching bg components for periodicity wrapping via unwrapped coords
+    ux = np.zeros((nx, ny), dtype=np.int32)
+    uy = np.zeros((nx, ny), dtype=np.int32)
+    visited = np.zeros((nx, ny), dtype=bool)
+
+    for root in seam_roots:
+        sx, sy = np.argwhere(comp_id == root)[0]
+        sx_i, sy_i = int(sx), int(sy)
+        visited[sx_i, sy_i] = True
+        ux[sx_i, sy_i] = sx_i
+        uy[sx_i, sy_i] = sy_i
+        q = deque([(sx_i, sy_i)])
+        wraps = False
+        while q and not wraps:
+            x, y = q.popleft()
+            cur_ux = int(ux[x, y])
+            cur_uy = int(uy[x, y])
+            for dx_step, dy_step in offsets:
+                nx_i = (x + dx_step) % nx
+                ny_i = (y + dy_step) % ny
+                if comp_id[nx_i, ny_i] != root:
+                    continue
+                cand_ux = cur_ux + dx_step
+                cand_uy = cur_uy + dy_step
+                if visited[nx_i, ny_i]:
+                    if ux[nx_i, ny_i] != cand_ux or uy[nx_i, ny_i] != cand_uy:
+                        wraps = True
+                        break
+                else:
+                    visited[nx_i, ny_i] = True
+                    ux[nx_i, ny_i] = cand_ux
+                    uy[nx_i, ny_i] = cand_uy
+                    q.append((nx_i, ny_i))
+        if not wraps:
+            n_holes += 1
+
+    return n_holes
+
+
+def _count_components_and_holes(work, eff_thr, analyze_black, disconnect_fg, is_periodic):
+    """Return ``(num_components, num_holes)`` consistent with MS connectivity."""
+    fg = (work < eff_thr) if analyze_black else (work >= eff_thr)
+    fg_diag = not disconnect_fg
+    bg_diag = disconnect_fg
+
+    if is_periodic:
+        fg_per = fg[:-1, :-1]
+        _, _, num_components = _periodic_union_find_components(fg_per, fg_diag)
+        num_holes = _count_periodic_holes(~fg_per, bg_diag)
+        return int(num_components), int(num_holes)
+
+    fg_struct = np.ones((3, 3), dtype=np.int8) if fg_diag else np.array(
+        [[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.int8
+    )
+    bg_struct = np.ones((3, 3), dtype=np.int8) if bg_diag else np.array(
+        [[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.int8
+    )
+    _, num_components = _ndimage_label(fg, structure=fg_struct)
+    bg_lbl, n_bg = _ndimage_label(~fg, structure=bg_struct)
+    if n_bg == 0 or bg_lbl.shape[0] == 0 or bg_lbl.shape[1] == 0:
+        return int(num_components), 0
+    is_border = np.zeros(n_bg + 1, dtype=bool)
+    is_border[bg_lbl[0, :]] = True
+    is_border[bg_lbl[-1, :]] = True
+    is_border[bg_lbl[:, 0]] = True
+    is_border[bg_lbl[:, -1]] = True
+    num_holes = int(np.count_nonzero(~is_border[1:]))
+    return int(num_components), int(num_holes)
+
+
+def _extract_full_ms_segments_and_vertices(
+    bdata, bmask, nx, ny, dx, dy, disconnect_fg, is_periodic, need_vertices
+):
+    """Extract oriented segments in grid-local coords and optionally matched vertices."""
+    b_lut, t_low, t_up, t_left, t_right = bdata
+    m = b_lut.size
+    ncx = nx - 1
+    ncy = ny - 1
+
+    px = np.empty((4, m), dtype=np.float64)
+    px[0] = t_low * dx
+    px[1] = t_up * dx
+    px[2] = 0.0
+    px[3] = dx
+
+    py = np.empty((4, m), dtype=np.float64)
+    py[0] = 0.0
+    py[1] = dy
+    py[2] = t_left * dy
+    py[3] = t_right * dy
+
+    if disconnect_fg:
+        seg1_beg, seg1_end = _SEG1_BEG_DISC, _SEG1_END_DISC
+        seg2_beg, seg2_end = _SEG2_BEG_DISC, _SEG2_END_DISC
+    else:
+        seg1_beg, seg1_end = _SEG1_BEG_CONN, _SEG1_END_CONN
+        seg2_beg, seg2_end = _SEG2_BEG_CONN, _SEG2_END_CONN
+
+    cx, cy = np.nonzero(bmask)
+    idx = np.arange(m, dtype=np.intp)
+    b1 = seg1_beg[b_lut]
+    e1 = seg1_end[b_lut]
+
+    x0 = cx * dx + px[b1, idx]
+    y0 = cy * dy + py[b1, idx]
+    x1 = cx * dx + px[e1, idx]
+    y1 = cy * dy + py[e1, idx]
+
+    saddles = np.nonzero((b_lut == 6) | (b_lut == 9))[0]
+    if saddles.size > 0:
+        s_lut = b_lut[saddles]
+        b2 = seg2_beg[s_lut]
+        e2 = seg2_end[s_lut]
+        cx_s = cx[saddles]
+        cy_s = cy[saddles]
+        x0 = np.concatenate((x0, cx_s * dx + px[b2, saddles]))
+        y0 = np.concatenate((y0, cy_s * dy + py[b2, saddles]))
+        x1 = np.concatenate((x1, cx_s * dx + px[e2, saddles]))
+        y1 = np.concatenate((y1, cy_s * dy + py[e2, saddles]))
+        if need_vertices:
+            all_cx = np.concatenate((cx, cx_s))
+            all_cy = np.concatenate((cy, cy_s))
+            all_be = np.concatenate((b1, b2))
+            all_ee = np.concatenate((e1, e2))
+    elif need_vertices:
+        all_cx = cx
+        all_cy = cy
+        all_be = b1
+        all_ee = e1
+
+    if not need_vertices:
+        return x0, y0, x1, y1, None
+
+    def _edge_vid(cell_x, cell_y, edge_code):
+        vid = np.empty(cell_x.size, dtype=np.int64)
+        h_stride = ncy if is_periodic else (ncy + 1)
+        h_offset = ncx * h_stride
+
+        m0 = edge_code == _E_LOW
+        if np.any(m0):
+            vid[m0] = cell_x[m0] * h_stride + cell_y[m0]
+        m1 = edge_code == _E_UP
+        if np.any(m1):
+            hy = (cell_y[m1] + 1) % ncy if is_periodic else (cell_y[m1] + 1)
+            vid[m1] = cell_x[m1] * h_stride + hy
+        m2 = edge_code == _E_LEFT
+        if np.any(m2):
+            vid[m2] = h_offset + cell_x[m2] * ncy + cell_y[m2]
+        m3 = edge_code == _E_RIGHT
+        if np.any(m3):
+            vx = (cell_x[m3] + 1) % ncx if is_periodic else (cell_x[m3] + 1)
+            vid[m3] = h_offset + vx * ncy + cell_y[m3]
+        return vid
+
+    beg_vid = _edge_vid(all_cx, all_cy, all_be)
+    end_vid = _edge_vid(all_cx, all_cy, all_ee)
+
+    seg_dx = x1 - x0
+    seg_dy = y1 - y0
+    p = np.hypot(seg_dx, seg_dy)
+    nz = p > 0.0
+    if not np.any(nz):
+        empty_f = np.empty(0, dtype=np.float64)
+        empty_c = np.empty(0, dtype=np.complex128)
+        return x0, y0, x1, y1, (empty_f, empty_f, empty_c, empty_c)
+
+    nz_x1 = x1[nz]
+    nz_y1 = y1[nz]
+    nz_n = (seg_dy[nz] - 1j * seg_dx[nz]) / p[nz]
+    nz_beg = beg_vid[nz]
+    nz_end = end_vid[nz]
+
+    # Contract chains of zero-length segments (caused by grid corners == threshold)
+    z_mask = ~nz
+    if np.any(z_mask):
+        z_beg = beg_vid[z_mask]
+        z_end = end_vid[z_mask]
+        z_ord = np.argsort(z_beg)
+        z_beg_s = z_beg[z_ord]
+        z_end_s = z_end[z_ord]
+        cur_end = nz_end.copy()
+        for _ in range(8):
+            pos = np.searchsorted(z_beg_s, cur_end)
+            pos_safe = np.minimum(pos, z_beg_s.size - 1)
+            hit = (pos < z_beg_s.size) & (z_beg_s[pos_safe] == cur_end)
+            if not np.any(hit):
+                break
+            cur_end[hit] = z_end_s[pos_safe[hit]]
+        nz_end = cur_end
+
+    # Match outgoing segment at each vertex
+    ord_beg = np.argsort(nz_beg)
+    beg_s = nz_beg[ord_beg]
+    pos = np.searchsorted(beg_s, nz_end)
+    pos_safe = np.minimum(pos, beg_s.size - 1)
+    matched = (pos < beg_s.size) & (beg_s[pos_safe] == nz_end)
+    if not np.any(matched):
+        empty_f = np.empty(0, dtype=np.float64)
+        empty_c = np.empty(0, dtype=np.complex128)
+        return x0, y0, x1, y1, (empty_f, empty_f, empty_c, empty_c)
+
+    inc_idx = np.nonzero(matched)[0]
+    out_idx = ord_beg[pos_safe[matched]]
+    vx = nz_x1[inc_idx]
+    vy = nz_y1[inc_idx]
+    n_in = nz_n[inc_idx]
+    n_out = nz_n[out_idx]
+    return x0, y0, x1, y1, (vx, vy, n_in, n_out)
 
 
 def _marching_squares_imt(
@@ -554,6 +1519,295 @@ def _marching_squares_imt(
 
     perimeter, psi = _accumulate_segments_psi(all_dx, all_dy, max_s)
     return area, perimeter, psi
+
+
+def _marching_squares_extended(
+    arr_xy,
+    threshold,
+    dx,
+    dy,
+    is_regular,
+    analyze_black,
+    connect_black,
+    max_s,
+    *,
+    wanted,
+    center_mode,
+    center_arr,
+    origin_xy,
+    is_periodic,
+):
+    """Compute requested 2D Minkowski tensors and invariants on prepared ``arr_xy``."""
+    pix_area = dx * dy
+    need_topol_counts = ('num_components' in wanted) or ('num_holes' in wanted)
+    need_w0_moments = bool(wanted & {
+        'w010', 'w020', 'w020_beta', 'w020_trace', 'w020_trace_ratio',
+        'centroid_offset_10', 'centroid_offset_20',
+        'w020_w102_angle', 'w020_w102_align',
+        'bispectrum_centroid', 'bispectrum_centroid_odd', 'bispectrum_w020',
+    }) or (
+        center_mode == 'centroid_area'
+        and bool(wanted & {'w110', 'w120', 'w210', 'w220', 'w120_trace', 'w220_trace', 'w120_trace_ratio', 'w220_trace_ratio'})
+    )
+    need_w1_moments = bool(wanted & {
+        'w110', 'w120', 'w120_beta', 'w120_trace', 'w120_trace_ratio',
+        'centroid_offset_10', 'centroid_offset_21',
+        'bispectrum_centroid', 'bispectrum_centroid_odd',
+    })
+    need_w2_moments = bool(wanted & {
+        'w210', 'w220', 'w220_beta', 'w220_trace', 'w220_trace_ratio',
+        'centroid_offset_20', 'centroid_offset_21',
+    })
+    need_curv_imt = bool(wanted & {'psi_curv', 'q_curv', 'bispectrum_curv'})
+    need_curv_total = need_curv_imt or bool(wanted & {'total_abs_curvature', 'ruffling_index'})
+    need_vertices = need_w2_moments or need_curv_total
+    need_work = need_topol_counts or need_w0_moments
+
+    data = _marching_squares_boundary_data(
+        arr_xy, threshold, is_regular, analyze_black, connect_black, return_work=need_work
+    )
+    origin_arr = np.asarray(origin_xy, dtype=np.float64)
+
+    if data is None:
+        return _finalize_extended_result(
+            wanted=wanted,
+            center_mode=center_mode,
+            center_arr=center_arr,
+            max_s=max_s,
+            area=0.0,
+            perimeter=0.0,
+            psi=np.zeros(max_s + 1, dtype=np.complex128),
+            euler=0.0,
+            num_components=0,
+            num_holes=0,
+            anchor_xy=origin_arr,
+            w010_loc=np.zeros(2, dtype=np.float64),
+            w020_loc=np.zeros((2, 2), dtype=np.float64),
+            w100=0.0,
+            w110_loc=np.zeros(2, dtype=np.float64),
+            w120_loc=np.zeros((2, 2), dtype=np.float64),
+            w200=0.0,
+            w210_loc=np.zeros(2, dtype=np.float64),
+            w220_loc=np.zeros((2, 2), dtype=np.float64),
+            total_abs_curvature=0.0,
+            psi_curv=np.zeros(max_s + 1, dtype=np.complex128) if need_curv_imt else None,
+        )
+
+    if need_work:
+        n_full, bdata, disconnect_fg, bmask, work, eff_thr = data
+    else:
+        n_full, bdata, disconnect_fg, bmask = data
+        work = eff_thr = None
+
+    num_components = 0
+    num_holes = 0
+    if need_topol_counts:
+        num_components, num_holes = _count_components_and_holes(
+            work, eff_thr, analyze_black, disconnect_fg, is_periodic
+        )
+
+    nx, ny = arr_xy.shape
+    anchor_xy = origin_arr
+
+    if bdata is None:
+        area = float(n_full) * pix_area
+        w010_loc = np.zeros(2, dtype=np.float64)
+        w020_loc = np.zeros((2, 2), dtype=np.float64)
+        if need_w0_moments and n_full > 0:
+            # All cells are full foreground: exact rectangle [0, (nx-1)*dx] x [0, (ny-1)*dy]
+            lx = (nx - 1) * dx
+            ly = (ny - 1) * dy
+            w010_loc = np.array([0.5 * lx * area, 0.5 * ly * area], dtype=np.float64)
+            w020_loc = np.array(
+                [
+                    [area * (lx * lx) / 3.0, area * lx * ly / 4.0],
+                    [area * lx * ly / 4.0, area * (ly * ly) / 3.0],
+                ],
+                dtype=np.float64,
+            )
+        return _finalize_extended_result(
+            wanted=wanted,
+            center_mode=center_mode,
+            center_arr=center_arr,
+            max_s=max_s,
+            area=area,
+            perimeter=0.0,
+            psi=np.zeros(max_s + 1, dtype=np.complex128),
+            euler=0.0,
+            num_components=num_components,
+            num_holes=num_holes,
+            anchor_xy=anchor_xy,
+            w010_loc=w010_loc,
+            w020_loc=w020_loc,
+            w100=0.0,
+            w110_loc=np.zeros(2, dtype=np.float64),
+            w120_loc=np.zeros((2, 2), dtype=np.float64),
+            w200=0.0,
+            w210_loc=np.zeros(2, dtype=np.float64),
+            w220_loc=np.zeros((2, 2), dtype=np.float64),
+            total_abs_curvature=0.0,
+            psi_curv=np.zeros(max_s + 1, dtype=np.complex128) if need_curv_imt else None,
+        )
+
+    b_lut, t_low, t_up, t_left, t_right = bdata
+
+    # --- Area ---
+    w = _AREA_W_DISC if disconnect_fg else _AREA_W_CONN
+    a_sw = 0.5 * t_low * t_left
+    a_nw = 0.5 * t_up * (1.0 - t_left)
+    a_se = 0.5 * (1.0 - t_low) * t_right
+    a_ne = 0.5 * (1.0 - t_up) * (1.0 - t_right)
+    a_left = 0.5 * (t_low + t_up)
+    a_bot = 0.5 * (t_left + t_right)
+
+    boundary_area_cells = (
+        np.sum(w[b_lut, 0])
+        + np.dot(w[b_lut, 1], a_sw)
+        + np.dot(w[b_lut, 2], a_nw)
+        + np.dot(w[b_lut, 3], a_se)
+        + np.dot(w[b_lut, 4], a_ne)
+        + np.dot(w[b_lut, 5], a_left)
+        + np.dot(w[b_lut, 6], a_bot)
+    )
+    area = (float(n_full) + float(boundary_area_cells)) * pix_area
+
+    # --- Euler characteristic from 16-case LUT ---
+    euler_lut = _EULER_DISC if disconnect_fg else _EULER_CONN
+    euler = float(np.sum(euler_lut[b_lut]))
+    w200 = float(np.pi * euler)
+
+    # --- Segments, IMTs, and optional position/curvature moments ---
+    need_full_coords = need_w0_moments or need_w1_moments or need_vertices
+    if not need_full_coords:
+        seg1_dx, seg1_dy, _, seg2_dx, seg2_dy = _extract_boundary_segments(
+            bdata, dx, dy, disconnect_fg
+        )
+        if seg2_dx is not None:
+            all_dx = np.concatenate((seg1_dx, seg2_dx))
+            all_dy = np.concatenate((seg1_dy, seg2_dy))
+        else:
+            all_dx = seg1_dx
+            all_dy = seg1_dy
+        perimeter, psi = _accumulate_segments_psi(all_dx, all_dy, max_s)
+        w100 = 0.5 * perimeter
+        return _finalize_extended_result(
+            wanted=wanted,
+            center_mode=center_mode,
+            center_arr=center_arr,
+            max_s=max_s,
+            area=area,
+            perimeter=perimeter,
+            psi=psi,
+            euler=euler,
+            num_components=num_components,
+            num_holes=num_holes,
+            anchor_xy=anchor_xy,
+            w010_loc=np.zeros(2, dtype=np.float64),
+            w020_loc=np.zeros((2, 2), dtype=np.float64),
+            w100=w100,
+            w110_loc=np.zeros(2, dtype=np.float64),
+            w120_loc=np.zeros((2, 2), dtype=np.float64),
+            w200=w200,
+            w210_loc=np.zeros(2, dtype=np.float64),
+            w220_loc=np.zeros((2, 2), dtype=np.float64),
+            total_abs_curvature=0.0,
+            psi_curv=None,
+        )
+
+    x0, y0, x1, y1, vert_data = _extract_full_ms_segments_and_vertices(
+        bdata, bmask, nx, ny, dx, dy, disconnect_fg, is_periodic, need_vertices
+    )
+    seg_dx = x1 - x0
+    seg_dy = y1 - y0
+    p = np.hypot(seg_dx, seg_dy)
+    nz = p > 0.0
+    perimeter, psi = _accumulate_segments_psi(seg_dx, seg_dy, max_s)
+    w100 = 0.5 * perimeter
+
+    # Choose a grid-local anchor right at the object for floating-point stability
+    if x0.size > 0:
+        anchor_loc = np.array([float(np.mean(x0)), float(np.mean(y0))], dtype=np.float64)
+    else:
+        anchor_loc = np.array(
+            [0.5 * (nx - 1) * dx, 0.5 * (ny - 1) * dy],
+            dtype=np.float64,
+        )
+    anchor_xy = origin_arr + anchor_loc
+
+    if need_w1_moments:
+        if np.any(nz):
+            _, w110_loc, w120_loc = _moments_from_contour_segments(
+                x0[nz] - anchor_loc[0],
+                y0[nz] - anchor_loc[1],
+                x1[nz] - anchor_loc[0],
+                y1[nz] - anchor_loc[1],
+                p[nz],
+            )
+        else:
+            w110_loc = np.zeros(2, dtype=np.float64)
+            w120_loc = np.zeros((2, 2), dtype=np.float64)
+    else:
+        w110_loc = np.zeros(2, dtype=np.float64)
+        w120_loc = np.zeros((2, 2), dtype=np.float64)
+
+    if need_w0_moments:
+        cx0, cy0, cx1, cy1 = _outer_closure_segments(work, eff_thr, analyze_black, dx, dy)
+        if cx0.size > 0:
+            gx0 = np.concatenate((x0, cx0)) - anchor_loc[0]
+            gy0 = np.concatenate((y0, cy0)) - anchor_loc[1]
+            gx1 = np.concatenate((x1, cx1)) - anchor_loc[0]
+            gy1 = np.concatenate((y1, cy1)) - anchor_loc[1]
+        else:
+            gx0 = x0 - anchor_loc[0]
+            gy0 = y0 - anchor_loc[1]
+            gx1 = x1 - anchor_loc[0]
+            gy1 = y1 - anchor_loc[1]
+        _, w010_loc, w020_loc = _moments_from_closed_segments(gx0, gy0, gx1, gy1)
+    else:
+        w010_loc = np.zeros(2, dtype=np.float64)
+        w020_loc = np.zeros((2, 2), dtype=np.float64)
+
+    if need_vertices:
+        vx, vy, n_in, n_out = vert_data
+        w210_loc, w220_loc, total_abs_curvature, psi_curv = _curvature_and_moments_from_vertices(
+            vx - anchor_loc[0],
+            vy - anchor_loc[1],
+            n_in,
+            n_out,
+            max_s,
+            need_curv_imt,
+            need_w2_moments,
+        )
+    else:
+        w210_loc = np.zeros(2, dtype=np.float64)
+        w220_loc = np.zeros((2, 2), dtype=np.float64)
+        total_abs_curvature = 0.0
+        psi_curv = None
+
+    return _finalize_extended_result(
+        wanted=wanted,
+        center_mode=center_mode,
+        center_arr=center_arr,
+        max_s=max_s,
+        area=area,
+        perimeter=perimeter,
+        psi=psi,
+        euler=euler,
+        num_components=num_components,
+        num_holes=num_holes,
+        anchor_xy=anchor_xy,
+        w010_loc=w010_loc,
+        w020_loc=w020_loc,
+        w100=w100,
+        w110_loc=w110_loc,
+        w120_loc=w120_loc,
+        w200=w200,
+        w210_loc=w210_loc,
+        w220_loc=w220_loc,
+        total_abs_curvature=total_abs_curvature,
+        psi_curv=psi_curv,
+    )
+
 
 
 def _marching_squares_map_single(
@@ -613,7 +1867,207 @@ def _polygon_imt_core(verts, max_s, ensure_ccw=False):
     return area, perimeter, psi
 
 
-def imt_polygon(vertices, *, max_s=12, ensure_ccw=False):
+def _polygon_imt_extended(verts, max_s, ensure_ccw, *, wanted, center_mode, center_arr):
+    """Compute requested 2D Minkowski tensors and invariants for a closed polygon."""
+    anchor = verts[0].astype(np.float64, copy=True)
+    v = verts - anchor
+    x0 = v[:, 0]
+    y0 = v[:, 1]
+    x1 = np.roll(x0, -1)
+    y1 = np.roll(y0, -1)
+
+    need_w0 = bool(wanted & {
+        'w010', 'w020', 'w020_beta', 'w020_trace', 'w020_trace_ratio',
+        'centroid_offset_10', 'centroid_offset_20',
+        'w020_w102_angle', 'w020_w102_align',
+        'bispectrum_centroid', 'bispectrum_centroid_odd', 'bispectrum_w020',
+    }) or (
+        center_mode == 'centroid_area'
+        and bool(wanted & {'w110', 'w120', 'w210', 'w220', 'w120_trace', 'w220_trace', 'w120_trace_ratio', 'w220_trace_ratio'})
+    )
+
+    if need_w0:
+        area, w010_loc, w020_loc = _moments_from_closed_segments(x0, y0, x1, y1)
+    else:
+        area = 0.5 * float(np.sum(x0 * y1 - x1 * y0))
+        w010_loc = np.zeros(2, dtype=np.float64)
+        w020_loc = np.zeros((2, 2), dtype=np.float64)
+
+    if ensure_ccw and area < 0.0:
+        v = v[::-1]
+        x0 = v[:, 0]
+        y0 = v[:, 1]
+        x1 = np.roll(x0, -1)
+        y1 = np.roll(y0, -1)
+        area = -area
+        if need_w0:
+            w010_loc = -w010_loc
+            w020_loc = -w020_loc
+
+    seg_dx = x1 - x0
+    seg_dy = y1 - y0
+    p = np.hypot(seg_dx, seg_dy)
+    nz = p > 0.0
+    perimeter, psi = _accumulate_segments_psi(seg_dx, seg_dy, max_s)
+    w100 = 0.5 * perimeter
+
+    need_w1 = bool(wanted & {
+        'w110', 'w120', 'w120_beta', 'w120_trace', 'w120_trace_ratio',
+        'centroid_offset_10', 'centroid_offset_21',
+        'bispectrum_centroid', 'bispectrum_centroid_odd',
+    })
+    need_w2 = bool(wanted & {
+        'w210', 'w220', 'w220_beta', 'w220_trace', 'w220_trace_ratio',
+        'centroid_offset_20', 'centroid_offset_21',
+    })
+    need_curv_imt = bool(wanted & {'psi_curv', 'q_curv', 'bispectrum_curv'})
+    need_curv_total = need_curv_imt or bool(wanted & {'total_abs_curvature', 'ruffling_index'})
+    need_topol = bool(wanted & {'euler', 'w200', 'num_components', 'num_holes'})
+    need_verts = need_w2 or need_curv_total or need_topol
+
+    if need_w1 and np.any(nz):
+        _, w110_loc, w120_loc = _moments_from_contour_segments(
+            x0[nz], y0[nz], x1[nz], y1[nz], p[nz]
+        )
+    else:
+        w110_loc = np.zeros(2, dtype=np.float64)
+        w120_loc = np.zeros((2, 2), dtype=np.float64)
+
+    if need_verts and np.count_nonzero(nz) >= 2:
+        p_nz = p[nz]
+        n_vec = (seg_dy[nz] - 1j * seg_dx[nz]) / p_nz
+        n_in = np.roll(n_vec, 1)
+        n_out = n_vec
+        vx = x0[nz]
+        vy = y0[nz]
+
+        cross = n_in.real * n_out.imag - n_in.imag * n_out.real
+        dot = n_in.real * n_out.real + n_in.imag * n_out.imag
+        alpha = np.arctan2(cross, dot)
+        euler = float(round(float(np.sum(alpha)) / (2.0 * np.pi)))
+        w200 = float(np.pi * euler)
+        num_components = 1
+        num_holes = 0
+
+        if need_w2 or need_curv_total:
+            w210_loc, w220_loc, total_abs_curvature, psi_curv = _curvature_and_moments_from_vertices(
+                vx, vy, n_in, n_out, max_s, need_curv_imt, need_w2
+            )
+        else:
+            w210_loc = np.zeros(2, dtype=np.float64)
+            w220_loc = np.zeros((2, 2), dtype=np.float64)
+            total_abs_curvature = 0.0
+            psi_curv = None
+    else:
+        euler = 0.0
+        w200 = 0.0
+        num_components = 0
+        num_holes = 0
+        w210_loc = np.zeros(2, dtype=np.float64)
+        w220_loc = np.zeros((2, 2), dtype=np.float64)
+        total_abs_curvature = 0.0
+        psi_curv = np.zeros(max_s + 1, dtype=np.complex128) if need_curv_imt else None
+
+    return _finalize_extended_result(
+        wanted=wanted,
+        center_mode=center_mode,
+        center_arr=center_arr,
+        max_s=max_s,
+        area=area,
+        perimeter=perimeter,
+        psi=psi,
+        euler=euler,
+        num_components=num_components,
+        num_holes=num_holes,
+        anchor_xy=anchor,
+        w010_loc=w010_loc,
+        w020_loc=w020_loc,
+        w100=w100,
+        w110_loc=w110_loc,
+        w120_loc=w120_loc,
+        w200=w200,
+        w210_loc=w210_loc,
+        w220_loc=w220_loc,
+        total_abs_curvature=total_abs_curvature,
+        psi_curv=psi_curv,
+    )
+
+
+def _output_schema_for_wanted(wanted, max_s, count_dtype=np.int64):
+    """Return ordered list of ``(key, tail_shape, dtype, fill_value)`` for stacked outputs."""
+    keys_ordered = []
+    seen = set()
+    for k in list(_IMT_KEYS) + list(_TOPOLOGY_KEYS) + list(_MOMENTS_KEYS) + list(_CURVATURE_KEYS) + list(_BISPECTRUM_KEYS):
+        if k in wanted and k not in seen:
+            keys_ordered.append(k)
+            seen.add(k)
+            if k in _RANK2_2D:
+                for suf in ('_eigvals', '_eigvecs'):
+                    ek = f'{k}{suf}'
+                    if ek not in seen:
+                        keys_ordered.append(ek)
+                        seen.add(ek)
+
+    complex_scalars = {
+        'bispectrum_even_odd',
+        'bispectrum_centroid',
+        'bispectrum_centroid_odd',
+        'bispectrum_w020',
+    }
+    int_scalars = {'num_components', 'num_holes'}
+    vec2_keys = {'w010', 'w110', 'w210'}
+    mat2_keys = {
+        'w020', 'w120', 'w220', 'w102',
+        'w020_eigvecs', 'w120_eigvecs', 'w220_eigvecs', 'w102_eigvecs',
+    }
+    eigval_keys = {'w020_eigvals', 'w120_eigvals', 'w220_eigvals', 'w102_eigvals'}
+
+    schema = []
+    for k in keys_ordered:
+        if k in ('psi', 'psi_curv'):
+            schema.append((k, (max_s + 1,), np.complex128, np.nan + 1j * np.nan))
+        elif k in ('q', 'q_curv'):
+            schema.append((k, (max_s + 1,), np.float64, np.nan))
+        elif k == 'bispectrum':
+            schema.append((k, (max(max_s - 3, 0),), np.complex128, np.nan + 1j * np.nan))
+        elif k == 'bispectrum_curv':
+            schema.append((k, (max(max_s - 1, 0),), np.complex128, np.nan + 1j * np.nan))
+        elif k in complex_scalars:
+            schema.append((k, (), np.complex128, np.nan + 1j * np.nan))
+        elif k in int_scalars:
+            fill = np.nan if count_dtype == np.float64 else 0
+            schema.append((k, (), count_dtype, fill))
+        elif k in vec2_keys or k in eigval_keys:
+            schema.append((k, (2,), np.float64, np.nan))
+        elif k in mat2_keys:
+            schema.append((k, (2, 2), np.float64, np.nan))
+        else:
+            schema.append((k, (), np.float64, np.nan))
+    return schema
+
+
+def _stack_2d_results(items, n_total, max_s, wanted, count_dtype=np.int64):
+    """Stack list of per-item result dicts (or ``None`` entries) into array dict."""
+    schema = _output_schema_for_wanted(wanted, max_s, count_dtype=count_dtype)
+    out = {}
+    for k, tail, dt, fill in schema:
+        out[k] = np.full((n_total,) + tail, fill, dtype=dt)
+    for i, item in enumerate(items):
+        if item is None:
+            continue
+        for k, _, _, _ in schema:
+            out[k][i] = item[k]
+    return out
+
+
+def imt_polygon(
+    vertices,
+    *,
+    max_s=12,
+    ensure_ccw=False,
+    compute='imt',
+    center='reference_centroid',
+):
     """Compute 2D Irreducible Minkowski Tensors (IMTs) of a simple polygon.
 
     Parameters
@@ -629,26 +2083,28 @@ def imt_polygon(vertices, *, max_s=12, ensure_ccw=False):
         If True and the polygon has negative signed area (clockwise winding),
         reverse the vertex order so outward normals point outward. Default is
         False (matching Papaya2's direct CCW convention).
+    compute : str or sequence of str, optional
+        Quantities to compute. Default ``'imt'`` returns the classic 6 keys
+        (``'area'``, ``'perimeter'``, ``'w102_beta'``, ``'isoper'``, ``'psi'``,
+        ``'q'``). Other presets are ``'topology'``, ``'moments'``,
+        ``'curvature'``, ``'bispectrum'``, and ``'all'``, or pass an explicit
+        sequence of key/preset names.
+    center : {'reference_centroid', 'centroid_area'} or None or (2,) array_like, optional
+        Reference origin for position-weighted moments (``w010..w220``).
+        Default is ``'reference_centroid'`` (vectors in original coordinates,
+        rank-2 tensors shifted to their own Minkowski centroid).
 
     Returns
     -------
     dict
-        Dictionary with keys:
-
-        - ``'area'`` : float — signed polygon area (positive for CCW).
-        - ``'perimeter'`` : float — total boundary length :math:`P`.
-        - ``'w102_beta'`` : float — anisotropy ratio :math:`\\beta_1^{0,2} = (1 - q_2)/(1 + q_2)`
-          (Papaya2's ``beta102``; named consistently with 3D ``w102_beta``),
-          or ``NaN`` if ``perimeter == 0`` or ``max_s < 2``.
-        - ``'isoper'`` : float — isoperimetric ratio :math:`4\\pi A / P^2`,
-          or ``NaN`` if ``perimeter == 0``.
-        - ``'psi'`` : (max_s + 1,) complex128 ndarray — complex IMTs
-          :math:`\\psi_s` for ``s = 0..max_s`` (``psi[0] == perimeter``).
-        - ``'q'`` : (max_s + 1,) float64 ndarray — normalized magnitudes
-          :math:`q_s = |\\psi_s| / P` for ``s = 0..max_s`` (``q[0] == 1.0``
-          when ``perimeter > 0``, else ``NaN``).
+        Dictionary of requested quantities. Under default ``compute='imt'``,
+        keys are ``'area'``, ``'perimeter'``, ``'w102_beta'``, ``'isoper'``,
+        ``'psi'``, ``'q'``.
     """
     max_s = _validate_max_s(max_s)
+    wanted, is_default_imt = _parse_compute_2d(compute)
+    center_mode, center_arr = _parse_center_2d(center)
+
     verts = np.asarray(vertices, dtype=np.float64)
     if verts.ndim != 2:
         raise ValueError(f"vertices must be a 2D array, got {verts.ndim}D")
@@ -661,8 +2117,14 @@ def imt_polygon(vertices, *, max_s=12, ensure_ccw=False):
     if not np.all(np.isfinite(verts)):
         raise ValueError("vertices must contain only finite coordinates")
 
-    area, perimeter, psi = _polygon_imt_core(verts, max_s, ensure_ccw=ensure_ccw)
-    return _finalize_single_result(area, perimeter, psi)
+    if is_default_imt:
+        area, perimeter, psi = _polygon_imt_core(verts, max_s, ensure_ccw=ensure_ccw)
+        return _finalize_single_result(area, perimeter, psi)
+
+    return _polygon_imt_extended(
+        verts, max_s, ensure_ccw,
+        wanted=wanted, center_mode=center_mode, center_arr=center_arr,
+    )
 
 
 def imt_image(
@@ -676,6 +2138,8 @@ def imt_image(
     connect='white',
     max_s=12,
     xy_order=False,
+    compute='imt',
+    center='reference_centroid',
 ):
     """Compute 2D Irreducible Minkowski Tensors (IMTs) of a 2D image via marching squares.
 
@@ -720,57 +2184,84 @@ def imt_image(
         If False (default), ``image`` is ``(row, col)`` with ``spacing=(sy, sx)``.
         If True, ``image`` is ``(x, y)`` with ``spacing=(sx, sy)``, giving
         bit-exact phase matching to Papaya2.
+    compute : str or sequence of str, optional
+        Quantities to compute. Default ``'imt'`` returns the classic 6 keys.
+        Other presets: ``'topology'``, ``'moments'``, ``'curvature'``,
+        ``'bispectrum'``, ``'all'``, or an explicit list of names/presets.
+    center : {'reference_centroid', 'centroid_area'} or None or (2,) array_like, optional
+        Reference origin for position-weighted moments (``w010..w220``).
 
     Returns
     -------
     dict
-        Dictionary with keys ``'area'``, ``'perimeter'``, ``'w102_beta'``,
-        ``'isoper'``, ``'psi'``, ``'q'``. For a scalar ``threshold``,
-        ``psi`` has shape ``(max_s + 1,)`` (complex128) and ``q`` has shape
-        ``(max_s + 1,)`` (float64). For a 1D ``threshold`` of length ``T``,
-        scalar fields have shape ``(T,)`` and ``psi``/``q`` have shape
-        ``(T, max_s + 1)``.
+        Dictionary of requested quantities. Under default ``compute='imt'``,
+        keys are ``'area'``, ``'perimeter'``, ``'w102_beta'``, ``'isoper'``,
+        ``'psi'``, ``'q'``. For a 1D ``threshold`` of length ``T``, outputs
+        have leading axis ``(T, ...)``.
     """
     max_s = _validate_max_s(max_s)
+    wanted, is_default_imt = _parse_compute_2d(compute)
+    center_mode, center_arr = _parse_center_2d(center)
     dx, dy = _parse_spacing(spacing, xy_order)
     thresholds, is_scalar = _parse_thresholds(threshold)
     is_regular, analyze_black, connect_black = _parse_flags(method, analyze, connect)
     arr_xy = _prepare_image_xy(image, boundary, xy_order)
 
+    is_periodic = isinstance(boundary, str) and boundary == 'periodic'
+    has_const_pad = (boundary is not None) and (not is_periodic)
+    origin_xy = (-dx, -dy) if has_const_pad else (0.0, 0.0)
+
     if is_scalar:
-        area, perimeter, psi = _marching_squares_imt(
-            arr_xy, thresholds[0], dx, dy, is_regular, analyze_black, connect_black, max_s
+        if is_default_imt:
+            area, perimeter, psi = _marching_squares_imt(
+                arr_xy, thresholds[0], dx, dy, is_regular, analyze_black, connect_black, max_s
+            )
+            return _finalize_single_result(area, perimeter, psi)
+        return _marching_squares_extended(
+            arr_xy, thresholds[0], dx, dy, is_regular, analyze_black, connect_black, max_s,
+            wanted=wanted, center_mode=center_mode, center_arr=center_arr,
+            origin_xy=origin_xy, is_periodic=is_periodic,
         )
-        return _finalize_single_result(area, perimeter, psi)
 
     n_thr = thresholds.size
-    areas = np.empty(n_thr, dtype=np.float64)
-    perimeters = np.empty(n_thr, dtype=np.float64)
-    w102_betas = np.empty(n_thr, dtype=np.float64)
-    isopers = np.empty(n_thr, dtype=np.float64)
-    psis = np.empty((n_thr, max_s + 1), dtype=np.complex128)
-    qs = np.empty((n_thr, max_s + 1), dtype=np.float64)
+    if is_default_imt:
+        areas = np.empty(n_thr, dtype=np.float64)
+        perimeters = np.empty(n_thr, dtype=np.float64)
+        w102_betas = np.empty(n_thr, dtype=np.float64)
+        isopers = np.empty(n_thr, dtype=np.float64)
+        psis = np.empty((n_thr, max_s + 1), dtype=np.complex128)
+        qs = np.empty((n_thr, max_s + 1), dtype=np.float64)
 
-    for i, thr in enumerate(thresholds):
-        area, perimeter, psi = _marching_squares_imt(
-            arr_xy, thr, dx, dy, is_regular, analyze_black, connect_black, max_s
+        for i, thr in enumerate(thresholds):
+            area, perimeter, psi = _marching_squares_imt(
+                arr_xy, thr, dx, dy, is_regular, analyze_black, connect_black, max_s
+            )
+            res = _finalize_single_result(area, perimeter, psi)
+            areas[i] = res['area']
+            perimeters[i] = res['perimeter']
+            w102_betas[i] = res['w102_beta']
+            isopers[i] = res['isoper']
+            psis[i] = res['psi']
+            qs[i] = res['q']
+
+        return {
+            'area': areas,
+            'perimeter': perimeters,
+            'w102_beta': w102_betas,
+            'isoper': isopers,
+            'psi': psis,
+            'q': qs,
+        }
+
+    items = [
+        _marching_squares_extended(
+            arr_xy, thr, dx, dy, is_regular, analyze_black, connect_black, max_s,
+            wanted=wanted, center_mode=center_mode, center_arr=center_arr,
+            origin_xy=origin_xy, is_periodic=is_periodic,
         )
-        res = _finalize_single_result(area, perimeter, psi)
-        areas[i] = res['area']
-        perimeters[i] = res['perimeter']
-        w102_betas[i] = res['w102_beta']
-        isopers[i] = res['isoper']
-        psis[i] = res['psi']
-        qs[i] = res['q']
-
-    return {
-        'area': areas,
-        'perimeter': perimeters,
-        'w102_beta': w102_betas,
-        'isoper': isopers,
-        'psi': psis,
-        'q': qs,
-    }
+        for thr in thresholds
+    ]
+    return _stack_2d_results(items, n_thr, max_s, wanted, count_dtype=np.int64)
 
 
 def minkowski_map(
@@ -862,6 +2353,8 @@ def imt_label_image(
     xy_order=False,
     autolabel=False,
     connectivity=1,
+    compute='imt',
+    center='reference_centroid',
 ):
     """Compute 2D Irreducible Minkowski Tensors for each object in a 2D label image.
 
@@ -905,15 +2398,24 @@ def imt_label_image(
     connectivity : {1, 2}, optional
         Neighborhood connectivity used when ``autolabel=True``: ``1`` for
         4-connectivity (default) or ``2`` for 8-connectivity.
+    compute : str or sequence of str, optional
+        Quantities to compute per label. Default ``'imt'`` returns the classic
+        6 keys. Other presets: ``'topology'``, ``'moments'``, ``'curvature'``,
+        ``'bispectrum'``, ``'all'``, or an explicit list of names/presets.
+    center : {'reference_centroid', 'centroid_area'} or None or (2,) array_like, optional
+        Reference origin for position-weighted moments (``w010..w220``) in
+        original image coordinates (crop/pad offsets are shifted back
+        automatically).
 
     Returns
     -------
     dict[int, dict]
         Mapping from integer label (or 1-based component ID if
-        ``autolabel=True``) to an IMT result dict with keys ``'area'``,
-        ``'perimeter'``, ``'w102_beta'``, ``'isoper'``, ``'psi'``, ``'q'``.
+        ``autolabel=True``) to an IMT result dict.
     """
     max_s = _validate_max_s(max_s)
+    wanted, is_default_imt = _parse_compute_2d(compute)
+    center_mode, center_arr = _parse_center_2d(center)
     dx, dy = _parse_spacing(spacing, xy_order)
     is_regular, _, connect_black = _parse_flags(method, 'white', connect)
     level = float(level)
@@ -988,28 +2490,45 @@ def imt_label_image(
                     lbl_xy[x_min[k]:x_max[k] + 1, y_min[k]:y_max[k] + 1] == lab_int
                 ).astype(np.float64)
                 crop = np.pad(crop, ((1, 1), (1, 1)), mode='constant', constant_values=0.0)
+                origin_xy = ((int(x_min[k]) - 1) * dx, (int(y_min[k]) - 1) * dy)
             else:
                 xs = max(0, int(x_min[k]) - 1)
                 xe = min(nx, int(x_max[k]) + 2)
                 ys = max(0, int(y_min[k]) - 1)
                 ye = min(ny, int(y_max[k]) + 2)
                 crop = (lbl_xy[xs:xe, ys:ye] == lab_int).astype(np.float64)
+                origin_xy = (xs * dx, ys * dy)
         else:
             full_mask = (lbl_xy == lab_int).astype(np.float64)
             crop = (
                 np.pad(full_mask, ((1, 1), (1, 1)), mode='constant', constant_values=0.0)
                 if pad else full_mask
             )
+            origin_xy = (-dx, -dy) if pad else (0.0, 0.0)
 
-        area, perimeter, psi = _marching_squares_imt(
-            crop, level, dx, dy, is_regular, False, connect_black, max_s
-        )
-        results[lab_int] = _finalize_single_result(area, perimeter, psi)
+        if is_default_imt:
+            area, perimeter, psi = _marching_squares_imt(
+                crop, level, dx, dy, is_regular, False, connect_black, max_s
+            )
+            results[lab_int] = _finalize_single_result(area, perimeter, psi)
+        else:
+            results[lab_int] = _marching_squares_extended(
+                crop, level, dx, dy, is_regular, False, connect_black, max_s,
+                wanted=wanted, center_mode=center_mode, center_arr=center_arr,
+                origin_xy=origin_xy, is_periodic=False,
+            )
 
     return results
 
 
-def imt_pointpattern(seeds, *, box=None, max_s=12):
+def imt_pointpattern(
+    seeds,
+    *,
+    box=None,
+    max_s=12,
+    compute='imt',
+    center='reference_centroid',
+):
     """Compute 2D Irreducible Minkowski Tensors of Voronoi cells for a point pattern.
 
     Uses ``scipy.spatial.Voronoi`` (Qhull) with 3x3 ghost-seed tiling for
@@ -1030,40 +2549,43 @@ def imt_pointpattern(seeds, *, box=None, max_s=12):
         ``0 <= x < Lx`` and ``0 <= y < Ly``.
     max_s : int, optional
         Maximum angular order :math:`s` (default 12).
+    compute : str or sequence of str, optional
+        Quantities to compute per cell. Default ``'imt'`` returns the classic
+        6 keys. Other presets: ``'topology'``, ``'moments'``, ``'curvature'``,
+        ``'bispectrum'``, ``'all'``, or an explicit list of names/presets.
+    center : {'reference_centroid', 'centroid_area'} or None or (2,) array_like, optional
+        Reference origin for position-weighted moments (``w010..w220``).
 
     Returns
     -------
     dict
-        Dictionary with keys matching input seed order:
-
-        - ``'area'`` : (N,) float64 ndarray
-        - ``'perimeter'`` : (N,) float64 ndarray
-        - ``'w102_beta'`` : (N,) float64 ndarray
-        - ``'isoper'`` : (N,) float64 ndarray
-        - ``'psi'`` : (N, max_s + 1) complex128 ndarray
-        - ``'q'`` : (N, max_s + 1) float64 ndarray
+        Dictionary with arrays aligned to input seed order.
     """
     max_s = _validate_max_s(max_s)
+    wanted, is_default_imt = _parse_compute_2d(compute)
+    center_mode, center_arr = _parse_center_2d(center)
     pts = np.asarray(seeds, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] != 2:
         raise ValueError(f"seeds must have shape (N, 2), got {pts.shape}")
 
     n = pts.shape[0]
-    areas = np.full(n, np.nan, dtype=np.float64)
-    perimeters = np.full(n, np.nan, dtype=np.float64)
-    w102_betas = np.full(n, np.nan, dtype=np.float64)
-    isopers = np.full(n, np.nan, dtype=np.float64)
-    psis = np.full((n, max_s + 1), np.nan + 1j * np.nan, dtype=np.complex128)
-    qs = np.full((n, max_s + 1), np.nan, dtype=np.float64)
-
-    result = {
-        'area': areas,
-        'perimeter': perimeters,
-        'w102_beta': w102_betas,
-        'isoper': isopers,
-        'psi': psis,
-        'q': qs,
-    }
+    if is_default_imt:
+        areas = np.full(n, np.nan, dtype=np.float64)
+        perimeters = np.full(n, np.nan, dtype=np.float64)
+        w102_betas = np.full(n, np.nan, dtype=np.float64)
+        isopers = np.full(n, np.nan, dtype=np.float64)
+        psis = np.full((n, max_s + 1), np.nan + 1j * np.nan, dtype=np.complex128)
+        qs = np.full((n, max_s + 1), np.nan, dtype=np.float64)
+        result = {
+            'area': areas,
+            'perimeter': perimeters,
+            'w102_beta': w102_betas,
+            'isoper': isopers,
+            'psi': psis,
+            'q': qs,
+        }
+    else:
+        result = None
 
     if box is not None:
         if isinstance(box, bool):
@@ -1085,8 +2607,13 @@ def imt_pointpattern(seeds, *, box=None, max_s=12):
         if not (np.isfinite(lx) and np.isfinite(ly) and lx > 0.0 and ly > 0.0):
             raise ValueError(f"box lengths must be positive finite numbers, got {(lx, ly)}")
 
+    def _empty_result():
+        if is_default_imt:
+            return result
+        return _stack_2d_results([None] * n, n, max_s, wanted, count_dtype=np.float64)
+
     if n == 0:
-        return result
+        return _empty_result()
 
     if not np.all(np.isfinite(pts)):
         raise ValueError("seeds must contain only finite coordinates")
@@ -1094,13 +2621,13 @@ def imt_pointpattern(seeds, *, box=None, max_s=12):
     if box is None:
         if n < 4:
             # Fewer than 4 points in 2D cannot produce any bounded Voronoi cell.
-            return result
+            return _empty_result()
         try:
             vor = Voronoi(pts)
         except QhullError:
             # Collinear points produce only unbounded cells in 2D.
             if np.linalg.matrix_rank(pts - pts[0]) < 2:
-                return result
+                return _empty_result()
             raise
     else:
         in_box = (
@@ -1130,6 +2657,7 @@ def imt_pointpattern(seeds, *, box=None, max_s=12):
     verts_all = vor.vertices
     point_region = vor.point_region
     regions = vor.regions
+    ext_items = [None] * n if not is_default_imt else None
 
     for i in range(n):
         reg = regions[point_region[i]]
@@ -1140,8 +2668,8 @@ def imt_pointpattern(seeds, *, box=None, max_s=12):
             continue
 
         # Sort vertices strictly CCW around centroid (every Voronoi cell is convex).
-        center = poly.mean(axis=0)
-        rel = poly - center
+        poly_center = poly.mean(axis=0)
+        rel = poly - poly_center
         angles = np.arctan2(rel[:, 1], rel[:, 0])
         poly = poly[np.argsort(angles)]
 
@@ -1154,16 +2682,25 @@ def imt_pointpattern(seeds, *, box=None, max_s=12):
             if np.count_nonzero(keep) >= 3:
                 poly = poly[keep]
 
-        area_i, peri_i, psi_i = _polygon_imt_core(poly, max_s, ensure_ccw=False)
-        res_i = _finalize_single_result(area_i, peri_i, psi_i)
-        areas[i] = res_i['area']
-        perimeters[i] = res_i['perimeter']
-        w102_betas[i] = res_i['w102_beta']
-        isopers[i] = res_i['isoper']
-        psis[i] = res_i['psi']
-        qs[i] = res_i['q']
+        if is_default_imt:
+            area_i, peri_i, psi_i = _polygon_imt_core(poly, max_s, ensure_ccw=False)
+            res_i = _finalize_single_result(area_i, peri_i, psi_i)
+            areas[i] = res_i['area']
+            perimeters[i] = res_i['perimeter']
+            w102_betas[i] = res_i['w102_beta']
+            isopers[i] = res_i['isoper']
+            psis[i] = res_i['psi']
+            qs[i] = res_i['q']
+        else:
+            ext_items[i] = _polygon_imt_extended(
+                poly, max_s, False,
+                wanted=wanted, center_mode=center_mode, center_arr=center_arr,
+            )
 
-    return result
+    if is_default_imt:
+        return result
+    return _stack_2d_results(ext_items, n, max_s, wanted, count_dtype=np.float64)
+
 
 
 __all__ = [
