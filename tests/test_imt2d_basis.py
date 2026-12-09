@@ -8,6 +8,9 @@ Tests for Wave 1 (#182): complete 2D Minkowski tensor basis on pykarambola.imt2d
 curvature-weighted IMTs, selective O(max_s) bispectrum & chirality, and compute gating).
 """
 
+from pathlib import Path
+import sys
+
 import numpy as np
 import pytest
 
@@ -18,7 +21,12 @@ from pykarambola import (
     imt_pointpattern,
     imt_polygon,
 )
-from tests.test_imt2d import (
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from test_imt2d import (  # noqa: E402
     _extrude_convex_polygon_ccw,
     _mock_image_xy,
     _parse_test_photo,

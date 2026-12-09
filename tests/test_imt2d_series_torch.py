@@ -415,12 +415,14 @@ class TestImt2dTorch:
     def test_real_torch_autograd_and_gradcheck(self):
         torch = pytest.importorskip("torch")
 
-        # Polygon gradcheck
-        verts = torch.tensor(
-            [[0.1, 0.2], [3.2, -0.1], [3.5, 1.7], [0.4, 2.0]],
-            dtype=torch.float64,
-            requires_grad=True,
-        )
+        # Asymmetric quadrilateral ensures q_3 > 0 (avoids exact parallelogram psi_3=0 cusp)
+        pts_asym = np.array([[0.1, 0.2], [3.2, -0.1], [3.8, 1.7], [0.4, 2.4]], dtype=np.float64)
+        ref = pk.imt_polygon(pts_asym, max_s=6, compute="all")
+        verts = torch.tensor(pts_asym, dtype=torch.float64, requires_grad=True)
+        poly_out = imt2d_torch.imt_polygon_torch(verts, max_s=6)
+        for k in ("area", "perimeter", "isoper", "w102_beta", "w020_beta"):
+            assert float(poly_out[k].detach().numpy()) == pytest.approx(ref[k], rel=1e-10, abs=1e-10)
+        assert np.allclose(poly_out["q"].detach().numpy(), ref["q"], atol=1e-10)
         assert torch.autograd.gradcheck(
             lambda v: (
                 imt2d_torch.imt_polygon_torch(v, max_s=4)["w102_beta"]
@@ -429,10 +431,38 @@ class TestImt2dTorch:
             ),
             (verts,),
             eps=1e-6,
-            atol=1e-4,
+            atol=1e-5,
         )
 
-        # Image backward gradient flow on a small grid including flat background zeros
+        # Image gradcheck on 10x10 grid with flat exact zero border pixels
+        yy, xx = np.ogrid[:10, :10]
+        base = np.exp(-((yy - 4.7) ** 2 / 6.0 + (xx - 4.3) ** 2 / 3.0))
+        base[0, :] = 0.0
+        base[-1, :] = 0.0
+        base[:, 0] = 0.0
+        base[:, -1] = 0.0
+
+        for temp, img_eps in ((0.25, 1e-6), (None, 1e-4)):
+            field = torch.tensor(base, dtype=torch.float64, requires_grad=True)
+            assert torch.autograd.gradcheck(
+                lambda f: (
+                    imt2d_torch.imt_image_torch(
+                        f, threshold=0.4, max_s=4, temperature=temp, eps=img_eps
+                    )["w102_beta"]
+                    + imt2d_torch.imt_image_torch(
+                        f, threshold=0.4, max_s=4, temperature=temp, eps=img_eps
+                    )["w020_beta"]
+                    + imt2d_torch.imt_image_torch(
+                        f, threshold=0.4, max_s=4, temperature=temp, eps=img_eps
+                    )["isoper"]
+                ),
+                (field,),
+                eps=1e-7,
+                atol=1e-4,
+                rtol=1e-3,
+            )
+
+        # Shape loss backward flow (both tensor target and precomputed dict target)
         target = torch.tensor(
             _soft_ellipse((16, 16), (8.0, 8.0), rx=5.0, ry=3.0, width=1.0),
             dtype=torch.float64,
@@ -442,3 +472,11 @@ class TestImt2dTorch:
         loss.backward()
         assert torch.all(torch.isfinite(pred.grad))
         assert float(pred.grad.abs().sum()) > 0.0
+
+        pred_dict = (0.3 * target + 0.1).clone().detach().requires_grad_(True)
+        loss_dict = imt2d_torch.imt_shape_loss_torch(
+            pred_dict, {"w102_beta": 0.9, "isoper": 0.95}, max_s=4, temperature=0.25
+        )
+        loss_dict.backward()
+        assert torch.all(torch.isfinite(pred_dict.grad))
+        assert float(pred_dict.grad.abs().sum()) > 0.0
