@@ -34,6 +34,7 @@ and all rotation-invariant magnitudes ``q[s]``, ``w102_beta``, ``align_2_4``,
 and cross-scale ``coherence[s]`` match identically under both conventions.
 """
 
+from collections.abc import Iterator
 import warnings
 
 import numpy as np
@@ -105,7 +106,9 @@ def _parse_sigma(sigma):
 
 def _parse_sigmas(sigmas):
     """Validate scalar or non-empty 1D sequence of non-negative finite sigmas."""
-    if sigmas is None or isinstance(sigmas, (bool, np.bool_, str, bytes)):
+    if isinstance(sigmas, Iterator):
+        sigmas = list(sigmas)
+    if sigmas is None or isinstance(sigmas, (bool, np.bool_, str, bytes, dict, set, frozenset)):
         raise ValueError(
             f"sigmas must be a non-empty 1D sequence of finite numbers >= 0, got {sigmas!r}"
         )
@@ -136,9 +139,15 @@ def _parse_sigmas(sigmas):
 
 def _parse_orders(orders):
     """Validate and deduplicate harmonic orders s >= 1, preserving order."""
-    if orders is None or isinstance(orders, (bool, np.bool_, str, bytes)):
+    if isinstance(orders, Iterator):
+        orders = list(orders)
+    if orders is None or isinstance(orders, (bool, np.bool_, str, bytes, dict, set, frozenset)):
         raise ValueError(f"orders must be a non-empty sequence of integers >= 1, got {orders!r}")
-    if np.ndim(orders) == 0:
+    if isinstance(orders, np.ndarray) and orders.ndim == 0:
+        if orders.dtype == np.bool_:
+            raise ValueError(f"orders must be a non-empty sequence of integers >= 1, got {orders!r}")
+        items = [orders.item()]
+    elif np.ndim(orders) == 0:
         items = [orders]
     else:
         raw = np.asarray(orders)
@@ -244,6 +253,18 @@ def _gradient_field(arr, *, sigma, dx, dy, nd_mode, xy_order):
     k0_x, k1_x = _gaussian_kernels_1d(sigma / dx)
     k0_y, k1_y = _gaussian_kernels_1d(sigma / dy)
 
+    nx, ny = (arr.shape[0], arr.shape[1]) if xy_order else (arr.shape[1], arr.shape[0])
+    rad_x = (k1_x.size - 1) // 2
+    rad_y = (k1_y.size - 1) // 2
+    if max(rad_x, rad_y) > 256 and (rad_x > 4 * nx or rad_y > 4 * ny):
+        warnings.warn(
+            f"Gaussian derivative kernel radius ({rad_x}, {rad_y}) exceeds 4x image "
+            f"dimensions ({nx}, {ny}); note that sigma={sigma!r} is in physical units "
+            f"matching spacing={(dy, dx) if not xy_order else (dx, dy)!r}.",
+            UserWarning,
+            stacklevel=3,
+        )
+
     if xy_order:
         # axis 0 is x (dx), axis 1 is y (dy)
         tmp_y = arr if k0_y.size == 1 else _ndimage_correlate1d(arr, k0_y, axis=1, mode=nd_mode)
@@ -259,36 +280,51 @@ def _gradient_field(arr, *, sigma, dx, dy, nd_mode, xy_order):
     return gx, gy
 
 
-def _harmonic_powers(u, orders):
-    """Compute {s: u**s} for integer orders s >= 1 via memoized multiplication."""
-    cache = {1: u}
+def _complex_pow_ri(ux, uy, s):
+    """Compute (Re, Im) of (ux + i*uy)**s via O(log s) binary exponentiation."""
+    res_c = None
+    res_s = None
+    base_c = ux
+    base_s = uy
+    exp = s
+    while exp > 0:
+        if exp & 1:
+            if res_c is None:
+                res_c = base_c.copy()
+                res_s = base_s.copy()
+            else:
+                res_c, res_s = (
+                    res_c * base_c - res_s * base_s,
+                    res_s * base_c + res_c * base_s,
+                )
+        exp >>= 1
+        if exp > 0:
+            base_c, base_s = (
+                base_c * base_c - base_s * base_s,
+                2.0 * base_c * base_s,
+            )
+    return res_c, res_s
 
-    def _pow(s):
-        if s in cache:
-            return cache[s]
-        if (s - 1) in cache:
-            res = cache[s - 1] * u
-            cache[s] = res
-            return res
-        half = s // 2
-        p_half = _pow(half)
-        res = p_half * p_half
-        if s % 2 == 1:
-            res = res * u
-        cache[s] = res
-        return res
 
-    return {s: _pow(s) for s in orders}
-
-
-def _compute_gradient_maps_single(arr, *, sigma, dx, dy, nd_mode, xy_order, orders, eps):
-    """Compute (gx, gy, m0, m) at one Gaussian derivative scale sigma."""
-    gx, gy = _gradient_field(arr, sigma=sigma, dx=dx, dy=dy, nd_mode=nd_mode, xy_order=xy_order)
-    m0 = np.hypot(gx, gy)
-    u = (gx + 1j * gy) / (m0 + eps)
-    u_pows = _harmonic_powers(u, orders)
-    m = {s: m0 * u_pows[s] for s in orders}
-    return gx, gy, m0, m
+def _iter_harmonic_components(m0, ux, uy, orders):
+    """Yield (s, m_s_re, m_s_im) as contiguous float64 arrays using O(1) buffers."""
+    max_s = max(orders)
+    if max_s <= 16:
+        order_set = set(orders)
+        c_cur = ux
+        s_cur = uy
+        if 1 in order_set:
+            yield 1, m0 * c_cur, m0 * s_cur
+        for s in range(2, max_s + 1):
+            c_nxt = c_cur * ux - s_cur * uy
+            s_nxt = s_cur * ux + c_cur * uy
+            c_cur, s_cur = c_nxt, s_nxt
+            if s in order_set:
+                yield s, m0 * c_cur, m0 * s_cur
+    else:
+        for s in orders:
+            c_s, s_s = _complex_pow_ri(ux, uy, s)
+            yield s, m0 * c_s, m0 * s_s
 
 
 def imt_gradient_map(
@@ -353,16 +389,19 @@ def imt_gradient_map(
     nd_mode = _parse_gradient_boundary(boundary)
     eps_f = _parse_eps(eps)
 
-    gx, gy, m0, m = _compute_gradient_maps_single(
-        arr,
-        sigma=sigma_f,
-        dx=dx,
-        dy=dy,
-        nd_mode=nd_mode,
-        xy_order=xy_order,
-        orders=orders_tup,
-        eps=eps_f,
+    gx, gy = _gradient_field(
+        arr, sigma=sigma_f, dx=dx, dy=dy, nd_mode=nd_mode, xy_order=xy_order
     )
+    m0 = np.hypot(gx, gy)
+    denom = m0 + eps_f
+    ux = gx / denom
+    uy = gy / denom
+    del denom
+    m_raw = {
+        s: re_s + 1j * im_s
+        for s, re_s, im_s in _iter_harmonic_components(m0, ux, uy, orders_tup)
+    }
+    m = {s: m_raw[s] for s in orders_tup}
     return {
         "m0": m0,
         "m": m,
@@ -391,6 +430,16 @@ def imt_gradient_multiscale(
     boundaries), then pools :math:`\\psi_s(\\Omega; \\sigma) = \\sum_{\\mathbf{x} \\in \\Omega}
     m_s(\\mathbf{x}; \\sigma)\\, dx\\, dy` over ``mask`` (or the full image
     when ``mask=None``).
+
+    Cross-order phase alignment ``align_2_4`` and cross-scale ``coherence``
+    are evaluated on dimensionless normalized moments
+    :math:`\\hat{\\psi}_s = \\psi_s / (\\psi_0 + \\epsilon)` to preserve contrast
+    and physical-unit invariance. When ``n_pixels == 0`` (empty image or
+    all-False ``mask``), ``psi_0`` and ``psi[s]`` are zero and normalized
+    metrics (``psi_0_density``, ``q``, ``w102_beta``, ``align_2_4``,
+    ``coherence``) are set to ``NaN``; non-empty constant regions yield
+    ``psi_0_density = 0.0``, ``q[s] = 0.0``, ``w102_beta = 1.0``,
+    ``align_2_4 = 0.0``, and ``coherence[s] = 0.0``.
 
     Parameters
     ----------
@@ -452,6 +501,30 @@ def imt_gradient_multiscale(
     pixel_area = dx * dy
     area = float(n_pixels) * pixel_area
     k_len = int(sigmas_arr.size)
+    coherence_pairs = [
+        (float(sigmas_arr[k]), float(sigmas_arr[k + 1]))
+        for k in range(k_len - 1)
+    ]
+
+    if n_pixels == 0:
+        n_coh = max(k_len - 1, 0)
+        out = {
+            "sigmas": sigmas_arr,
+            "orders": orders_tup,
+            "area": 0.0,
+            "n_pixels": 0,
+            "psi_0": np.zeros(k_len, dtype=np.float64),
+            "psi_0_density": np.full(k_len, np.nan, dtype=np.float64),
+            "psi": {s: np.zeros(k_len, dtype=np.complex128) for s in orders_tup},
+            "q": {s: np.full(k_len, np.nan, dtype=np.float64) for s in orders_tup},
+        }
+        if 2 in orders_tup:
+            out["w102_beta"] = np.full(k_len, np.nan, dtype=np.float64)
+        if 2 in orders_tup and 4 in orders_tup:
+            out["align_2_4"] = np.full(k_len, np.nan, dtype=np.float64)
+        out["coherence"] = {s: np.full(n_coh, np.nan, dtype=np.float64) for s in orders_tup}
+        out["coherence_pairs"] = coherence_pairs
+        return out
 
     psi_0 = np.empty(k_len, dtype=np.float64)
     psi_0_density = np.empty(k_len, dtype=np.float64)
@@ -459,28 +532,30 @@ def imt_gradient_multiscale(
     q = {s: np.empty(k_len, dtype=np.float64) for s in orders_tup}
 
     for k, sig in enumerate(sigmas_arr):
-        _, _, m0, m_maps = _compute_gradient_maps_single(
+        gx, gy = _gradient_field(
             arr,
             sigma=float(sig),
             dx=dx,
             dy=dy,
             nd_mode=nd_mode,
             xy_order=xy_order,
-            orders=orders_tup,
-            eps=eps_f,
         )
-        if mask_bool is None:
-            p0 = float(np.sum(m0)) * pixel_area
-        else:
-            p0 = float(np.sum(m0[mask_bool])) * pixel_area
+        m0 = np.hypot(gx, gy)
+        denom = m0 + eps_f
+        ux = gx / denom
+        uy = gy / denom
+        del gx, gy, denom
+        if mask_bool is not None:
+            m0 = m0[mask_bool]
+            ux = ux[mask_bool]
+            uy = uy[mask_bool]
+
+        p0 = float(np.sum(m0)) * pixel_area
         psi_0[k] = p0
         psi_0_density[k] = (p0 / area) if area > 0.0 else 0.0
 
-        for s in orders_tup:
-            if mask_bool is None:
-                ps = complex(np.sum(m_maps[s])) * pixel_area
-            else:
-                ps = complex(np.sum(m_maps[s][mask_bool])) * pixel_area
+        for s, re_s, im_s in _iter_harmonic_components(m0, ux, uy, orders_tup):
+            ps = complex(float(np.sum(re_s)), float(np.sum(im_s))) * pixel_area
             psi[s][k] = ps
             q[s][k] = float(abs(ps) / (p0 + eps_f))
 
@@ -495,27 +570,24 @@ def imt_gradient_multiscale(
         "q": q,
     }
 
+    hat_psi = {s: psi[s] / (psi_0 + eps_f) for s in orders_tup}
     if 2 in orders_tup:
         q2 = q[2]
         out["w102_beta"] = (1.0 - q2) / (1.0 + q2)
     if 2 in orders_tup and 4 in orders_tup:
-        p2 = psi[2]
-        p4 = psi[4]
-        out["align_2_4"] = np.real((p2 ** 2) * np.conj(p4)) / (
-            (np.abs(p2) ** 2) * np.abs(p4) + eps_f
+        h2 = hat_psi[2]
+        h4 = hat_psi[4]
+        out["align_2_4"] = np.real((h2 ** 2) * np.conj(h4)) / (
+            (np.abs(h2) ** 2) * np.abs(h4) + eps_f
         )
 
-    coherence_pairs = [
-        (float(sigmas_arr[k]), float(sigmas_arr[k + 1]))
-        for k in range(k_len - 1)
-    ]
     coherence = {}
     for s in orders_tup:
         if k_len >= 2:
-            pa = psi[s][:-1]
-            pb = psi[s][1:]
-            coherence[s] = np.real(pa * np.conj(pb)) / (
-                np.abs(pa) * np.abs(pb) + eps_f
+            ha = hat_psi[s][:-1]
+            hb = hat_psi[s][1:]
+            coherence[s] = np.real(ha * np.conj(hb)) / (
+                np.abs(ha) * np.abs(hb) + eps_f
             )
         else:
             coherence[s] = np.empty(0, dtype=np.float64)
@@ -660,9 +732,7 @@ def imt_gradient_label_image(
     n_coh = max(k_len - 1, 0)
     pixel_area = dx * dy
 
-    flat_lbl = np.ascontiguousarray(lbl).ravel()
-    nz_idx = np.flatnonzero(flat_lbl)
-    if nz_idx.size == 0:
+    def _empty_result():
         if return_format == "dict":
             return {}
         cols = _build_gradient_label_columns(
@@ -685,22 +755,32 @@ def imt_gradient_label_image(
         )
         return cols if return_format == "arrays" else _flat_columns_to_table(cols)
 
-    nz_vals = flat_lbl[nz_idx]
-    unique_raw = np.unique(nz_vals)
-    if lbl.dtype == np.uint64 and int(unique_raw[-1]) > int(np.iinfo(np.int64).max):
-        raise ValueError("uint64 labels exceeding int64 maximum are not supported")
-    unique_labels = unique_raw.astype(np.int64)
-    n_lab = int(unique_labels.size)
-    min_l = int(unique_labels[0])
-    max_l = int(unique_labels[-1])
-    use_direct = (min_l > 0) and (max_l <= max(flat_lbl.size, 65536))
+    flat_lbl = np.ascontiguousarray(lbl).ravel()
+    if flat_lbl.size == 0:
+        return _empty_result()
 
-    if use_direct:
-        n_pixels_arr = np.bincount(flat_lbl, minlength=max_l + 1)[unique_labels].astype(np.int64)
+    min_all = int(flat_lbl.min())
+    max_all = int(flat_lbl.max())
+    if min_all == 0 and max_all == 0:
+        return _empty_result()
+
+    if lbl.dtype == np.uint64 and max_all > int(np.iinfo(np.int64).max):
+        raise ValueError("uint64 labels exceeding int64 maximum are not supported")
+
+    if min_all >= 0 and max_all <= max(flat_lbl.size, 65536):
+        counts_all = np.bincount(flat_lbl, minlength=max_all + 1)
+        unique_labels = (np.flatnonzero(counts_all[1:]) + 1).astype(np.int64)
+        n_lab = int(unique_labels.size)
+        n_pixels_arr = counts_all[unique_labels].astype(np.int64)
 
         def _pool_weights(w):
-            return np.bincount(flat_lbl, weights=w.ravel(), minlength=max_l + 1)[unique_labels]
+            return np.bincount(flat_lbl, weights=w.ravel(), minlength=max_all + 1)[unique_labels]
     else:
+        nz_idx = np.flatnonzero(flat_lbl)
+        nz_vals = flat_lbl[nz_idx]
+        unique_raw = np.unique(nz_vals)
+        unique_labels = unique_raw.astype(np.int64)
+        n_lab = int(unique_labels.size)
         nz_inv = np.searchsorted(unique_raw, nz_vals)
         n_pixels_arr = np.bincount(nz_inv, minlength=n_lab).astype(np.int64)
 
@@ -715,27 +795,32 @@ def imt_gradient_label_image(
     q_mats = {s: np.empty((n_lab, k_len), dtype=np.float64) for s in orders_tup}
 
     for k, sig in enumerate(sigmas_arr):
-        _, _, m0, m_maps = _compute_gradient_maps_single(
+        gx, gy = _gradient_field(
             arr,
             sigma=float(sig),
             dx=dx,
             dy=dy,
             nd_mode=nd_mode,
             xy_order=xy_order,
-            orders=orders_tup,
-            eps=eps_f,
         )
+        m0 = np.hypot(gx, gy)
+        denom = m0 + eps_f
+        ux = gx / denom
+        uy = gy / denom
+        del gx, gy, denom
+
         p0 = _pool_weights(m0) * pixel_area
         psi_0_mat[:, k] = p0
         psi_0_density_mat[:, k] = np.where(area_arr > 0.0, p0 / safe_area, 0.0)
 
-        for s in orders_tup:
-            ms = m_maps[s]
-            re_sum = _pool_weights(ms.real) * pixel_area
-            im_sum = _pool_weights(ms.imag) * pixel_area
+        for s, re_s, im_s in _iter_harmonic_components(m0, ux, uy, orders_tup):
+            re_sum = _pool_weights(re_s) * pixel_area
+            im_sum = _pool_weights(im_s) * pixel_area
             ps = re_sum + 1j * im_sum
             psi_mats[s][:, k] = ps
             q_mats[s][:, k] = np.abs(ps) / (p0 + eps_f)
+
+    hat_psi_mats = {s: psi_mats[s] / (psi_0_mat + eps_f) for s in orders_tup}
 
     w102_beta_mat = None
     if 2 in orders_tup:
@@ -744,19 +829,19 @@ def imt_gradient_label_image(
 
     align_2_4_mat = None
     if 2 in orders_tup and 4 in orders_tup:
-        p2 = psi_mats[2]
-        p4 = psi_mats[4]
-        align_2_4_mat = np.real((p2 ** 2) * np.conj(p4)) / (
-            (np.abs(p2) ** 2) * np.abs(p4) + eps_f
+        h2 = hat_psi_mats[2]
+        h4 = hat_psi_mats[4]
+        align_2_4_mat = np.real((h2 ** 2) * np.conj(h4)) / (
+            (np.abs(h2) ** 2) * np.abs(h4) + eps_f
         )
 
     coh_mats = {}
     for s in orders_tup:
         if k_len >= 2:
-            pa = psi_mats[s][:, :-1]
-            pb = psi_mats[s][:, 1:]
-            coh_mats[s] = np.real(pa * np.conj(pb)) / (
-                np.abs(pa) * np.abs(pb) + eps_f
+            ha = hat_psi_mats[s][:, :-1]
+            hb = hat_psi_mats[s][:, 1:]
+            coh_mats[s] = np.real(ha * np.conj(hb)) / (
+                np.abs(ha) * np.abs(hb) + eps_f
             )
         else:
             coh_mats[s] = np.empty((n_lab, 0), dtype=np.float64)

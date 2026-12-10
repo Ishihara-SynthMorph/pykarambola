@@ -414,21 +414,39 @@ class TestInvariancesAndDescriptors:
                     )
 
         base = imt_gradient_multiscale(img, sigmas=sigmas, eps=1e-12)
-        for alpha in (0.05, 7.3, 100.0):
-            # Exact homogeneity when eps scales with alpha, and tight practical
-            # invariance with fixed default eps=1e-12
-            scaled_exact = imt_gradient_multiscale(alpha * img, sigmas=sigmas, eps=alpha * 1e-12)
+        for alpha in (1e-5, 0.05, 7.3, 100.0, 1e120):
+            # Contrast invariance with fixed default eps=1e-12 across tiny and huge intensities
             scaled = imt_gradient_multiscale(alpha * img, sigmas=sigmas, eps=1e-12)
-            assert np.allclose(scaled_exact["psi_0"], alpha * base["psi_0"], rtol=1e-12)
-            assert np.allclose(scaled["psi_0"], alpha * base["psi_0"], rtol=1e-8)
-            assert np.allclose(scaled["psi_0_density"], alpha * base["psi_0_density"], rtol=1e-8)
-            assert np.allclose(scaled["w102_beta"], base["w102_beta"], rtol=1e-8, atol=1e-8)
-            assert np.allclose(scaled["align_2_4"], base["align_2_4"], rtol=1e-8, atol=1e-8)
+            assert np.allclose(scaled["psi_0"], alpha * base["psi_0"], rtol=1e-6)
+            assert np.allclose(scaled["psi_0_density"], alpha * base["psi_0_density"], rtol=1e-6)
+            assert np.allclose(scaled["w102_beta"], base["w102_beta"], rtol=1e-5, atol=1e-5)
+            assert np.allclose(scaled["align_2_4"], base["align_2_4"], rtol=1e-6, atol=1e-6)
             for s in (2, 3, 4):
-                assert np.allclose(scaled_exact["psi"][s], alpha * base["psi"][s], rtol=1e-12)
-                assert np.allclose(scaled["psi"][s], alpha * base["psi"][s], rtol=1e-8, atol=1e-8)
-                assert np.allclose(scaled["q"][s], base["q"][s], rtol=1e-8, atol=1e-8)
-                assert np.allclose(scaled["coherence"][s], base["coherence"][s], rtol=1e-8, atol=1e-8)
+                assert np.allclose(scaled["psi"][s], alpha * base["psi"][s], rtol=1e-4, atol=1e-12 * alpha + 1e-12)
+                assert np.allclose(scaled["q"][s], base["q"][s], rtol=1e-4, atol=1e-4)
+                assert np.allclose(scaled["coherence"][s], base["coherence"][s], rtol=1e-6, atol=1e-6)
+            if alpha <= 100.0:
+                scaled_exact = imt_gradient_multiscale(alpha * img, sigmas=sigmas, eps=alpha * 1e-12)
+                assert np.allclose(scaled_exact["psi_0"], alpha * base["psi_0"], rtol=1e-12)
+                for s in (2, 3, 4):
+                    assert np.allclose(scaled_exact["psi"][s], alpha * base["psi"][s], rtol=1e-12)
+
+        # Millimeter-scale physical spacing + low contrast (e.g. WSI 0.5 um/px in mm)
+        sp_mm = (0.0005, 0.0005)
+        sig_mm = (0.0005, 0.001, 0.002)
+        mm_ref = imt_gradient_multiscale(img, sigmas=sig_mm, spacing=sp_mm)
+        mm_low = imt_gradient_multiscale(0.01 * img, sigmas=sig_mm, spacing=sp_mm)
+        assert np.allclose(mm_low["w102_beta"], mm_ref["w102_beta"], atol=1e-6)
+        assert np.allclose(mm_low["align_2_4"], mm_ref["align_2_4"], atol=1e-6)
+        for s in (2, 3, 4):
+            assert np.allclose(mm_low["q"][s], mm_ref["q"][s], atol=1e-6)
+            assert np.allclose(mm_low["coherence"][s], mm_ref["coherence"][s], atol=1e-6)
+
+        lbl_mm = np.ones(img.shape, dtype=np.int32)
+        lbl_mm_res = imt_gradient_label_image(0.01 * img, lbl_mm, sigmas=sig_mm, spacing=sp_mm, return_format="dict")[1]
+        assert np.allclose(lbl_mm_res["align_2_4"], mm_ref["align_2_4"], atol=1e-6)
+        for s in (2, 3, 4):
+            assert np.allclose(lbl_mm_res["coherence"][s], mm_ref["coherence"][s], atol=1e-6)
 
     def test_anisotropic_spacing_preserves_physical_isotropy(self):
         # Circular disk in physical space sampled on 2:1 anisotropic pixel grid
@@ -664,6 +682,19 @@ class TestMultiLabelConsistencyAndFormats:
         non_empty = np.zeros((16, 20), dtype=np.int32)
         non_empty[4:10, 5:12] = 1
 
+        dict_n = imt_gradient_label_image(
+            img, non_empty, sigmas=sigmas, orders=orders, return_format="dict"
+        )
+        assert list(dict_n.keys()) == [1]
+        if 2 in orders:
+            assert "w102_beta" in dict_n[1]
+        else:
+            assert "w102_beta" not in dict_n[1]
+        if 2 in orders and 4 in orders:
+            assert "align_2_4" in dict_n[1]
+        else:
+            assert "align_2_4" not in dict_n[1]
+
         assert imt_gradient_label_image(
             img, empty, sigmas=sigmas, orders=orders, return_format="dict"
         ) == {}
@@ -700,7 +731,14 @@ class TestEdgeCasesAndValidation:
             ms = imt_gradient_multiscale(empty, sigmas=(1.0, 2.0))
             assert ms["area"] == 0.0 and ms["n_pixels"] == 0
             assert np.all(ms["psi_0"] == 0.0)
-            assert ms["coherence"][2].shape == (1,)
+            assert np.all(np.isnan(ms["psi_0_density"]))
+            assert np.all(np.isnan(ms["w102_beta"]))
+            assert np.all(np.isnan(ms["align_2_4"]))
+            for s in ms["orders"]:
+                assert np.all(ms["psi"][s] == 0.0j)
+                assert np.all(np.isnan(ms["q"][s]))
+                assert ms["coherence"][s].shape == (1,)
+                assert np.all(np.isnan(ms["coherence"][s]))
 
             lbl = np.empty(sh, dtype=np.int32)
             assert imt_gradient_label_image(empty, lbl, return_format="dict") == {}
@@ -714,21 +752,60 @@ class TestEdgeCasesAndValidation:
             assert gm["m0"].shape == (1, 1)
             assert np.isfinite(gm["m0"][0, 0])
 
-        # Empty all-False mask
+        # Empty all-False mask yields NaN normalized descriptors
         img = np.arange(20, dtype=np.float64).reshape(4, 5)
         ms_empty = imt_gradient_multiscale(img, mask=np.zeros((4, 5), dtype=bool))
         assert ms_empty["area"] == 0.0 and ms_empty["n_pixels"] == 0
         assert np.all(ms_empty["psi_0"] == 0.0)
-        assert np.all(ms_empty["psi_0_density"] == 0.0)
-        assert np.all(ms_empty["w102_beta"] == 1.0)
-        assert np.all(ms_empty["align_2_4"] == 0.0)
+        assert np.all(np.isnan(ms_empty["psi_0_density"]))
+        assert np.all(np.isnan(ms_empty["w102_beta"]))
+        assert np.all(np.isnan(ms_empty["align_2_4"]))
+        for s in ms_empty["orders"]:
+            assert np.all(ms_empty["psi"][s] == 0.0j)
+            assert np.all(np.isnan(ms_empty["q"][s]))
+            assert np.all(np.isnan(ms_empty["coherence"][s]))
 
-        # Custom orders (including high order > 4), scalar orders/sigmas, duplicate sigmas
+        # Non-empty constant full image yields finite zero densities and coherence=0
+        const_img = np.full((6, 7), 5.0, dtype=np.float64)
+        ms_const = imt_gradient_multiscale(const_img, sigmas=(1.0, 2.0))
+        assert ms_const["n_pixels"] == 42
+        assert np.all(ms_const["psi_0"] == 0.0)
+        assert np.all(ms_const["psi_0_density"] == 0.0)
+        assert np.all(ms_const["w102_beta"] == 1.0)
+        assert np.all(ms_const["align_2_4"] == 0.0)
+        for s in ms_const["orders"]:
+            assert np.all(ms_const["psi"][s] == 0.0j)
+            assert np.all(ms_const["q"][s] == 0.0)
+            assert np.all(ms_const["coherence"][s] == 0.0)
+
+        # Custom orders (including high order > 4), scalar/0-D/iterator inputs, duplicate sigmas
         ms_custom = imt_gradient_multiscale(img, sigmas=(2.0, 2.0), orders=(1, 2, 6, 2))
         assert ms_custom["orders"] == (1, 2, 6)
         assert "w102_beta" in ms_custom
         assert "align_2_4" not in ms_custom
         assert ms_custom["coherence"][6][0] == pytest.approx(1.0, abs=1e-6)
+
+        gm_0d = imt_gradient_map(img, orders=np.array(2))
+        assert gm_0d["orders"] == (2,)
+        ms_iter = imt_gradient_multiscale(
+            img, sigmas=(2.0 ** i for i in range(3)), orders=(s for s in (2, 4))
+        )
+        assert np.allclose(ms_iter["sigmas"], [1.0, 2.0, 4.0])
+        assert ms_iter["orders"] == (2, 4)
+
+        # High-order binary exponentiation branch (max_s > 16) matches complex powers
+        eps = 1e-12
+        gm_hi = imt_gradient_map(img, sigma=1.2, orders=(2, 17, 20), eps=eps)
+        u = (gm_hi["gx"] + 1j * gm_hi["gy"]) / (gm_hi["m0"] + eps)
+        for s in (2, 17, 20):
+            assert np.allclose(gm_hi["m"][s], gm_hi["m0"] * (u ** s), rtol=1e-12, atol=1e-12)
+        ms_hi = imt_gradient_multiscale(img, sigmas=(1.2,), orders=(2, 17, 20), eps=eps)
+        for s in (2, 17, 20):
+            assert ms_hi["psi"][s][0] == pytest.approx(complex(np.sum(gm_hi["m"][s])), rel=1e-12)
+
+        # Excessive physical sigma / spacing emits UserWarning
+        with pytest.warns(UserWarning, match="physical units"):
+            imt_gradient_map(np.ones((8, 8)), sigma=1.0, spacing=(0.001, 0.001))
 
         # Extreme sub-underflow sigma converges cleanly to sigma=0 without warnings or NaNs
         with warnings.catch_warnings(record=True) as rec:
@@ -765,12 +842,18 @@ class TestEdgeCasesAndValidation:
         for bad_sig in (-0.5, np.nan, np.inf, True, None, "1.0", [1.0]):
             with pytest.raises(ValueError):
                 imt_gradient_map(img, sigma=bad_sig)
-        for bad_sigs in (-0.5, [1.0, -0.1], [1.0, True], [np.nan], [], True, None, [[1.0, 2.0]], "1.0"):
+        for bad_sigs in (
+            -0.5, [1.0, -0.1], [1.0, True], [np.nan], [], True, None,
+            [[1.0, 2.0]], "1.0", {1.0, 2.0}, {"a": 1.0}, (x for x in ()),
+        ):
             with pytest.raises(ValueError):
                 imt_gradient_multiscale(img, sigmas=bad_sigs)
 
         # Bad orders
-        for bad_ord in (0, -2, (0, 2), (2.5,), (True,), True, None, "2", [], [[2, 4]]):
+        for bad_ord in (
+            0, -2, (0, 2), (2.5,), (True,), True, np.array(True), None,
+            "2", [], [[2, 4]], {2, 4}, {"a": 2}, (x for x in ()),
+        ):
             with pytest.raises(ValueError):
                 imt_gradient_map(img, orders=bad_ord)
 
