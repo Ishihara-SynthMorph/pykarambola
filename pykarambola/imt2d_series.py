@@ -6,6 +6,7 @@ import numpy as np
 
 from .imt2d import (
     _flat_columns_to_table,
+    _output_schema_for_wanted,
     _parse_compute_2d,
     _parse_n_jobs,
     _parse_return_format,
@@ -79,19 +80,33 @@ def _finite_runs(mask):
         yield int(s), int(e)
 
 
-def _unwrap_pi_periodic(alpha_raw, valid_mask):
+def _contiguous_valid_runs(valid_mask, frames=None):
+    """Yield (start, end) runs where mask is True and frame indices are consecutive."""
+    for s, e in _finite_runs(valid_mask):
+        if frames is None:
+            yield s, e
+        else:
+            cur_s = s
+            for idx in range(s + 1, e):
+                if int(frames[idx]) - int(frames[idx - 1]) != 1:
+                    yield cur_s, idx
+                    cur_s = idx
+            yield cur_s, e
+
+
+def _unwrap_pi_periodic(alpha_raw, valid_mask, frames=None):
     """Unwrap pi-periodic nematic orientation in contiguous valid runs."""
     out = np.full(alpha_raw.shape, np.nan, dtype=np.float64)
-    for s, e in _finite_runs(valid_mask):
+    for s, e in _contiguous_valid_runs(valid_mask, frames=frames):
         out[s:e] = 0.5 * np.unwrap(2.0 * alpha_raw[s:e])
     return out
 
 
-def _gradient_contiguous(vals, times_arr):
+def _gradient_contiguous(vals, times_arr, frames=None):
     """Differentiate a 1D trajectory wrt times_arr across contiguous finite runs."""
     out = np.full(vals.shape, np.nan, dtype=np.float64)
     finite = np.isfinite(vals)
-    for s, e in _finite_runs(finite):
+    for s, e in _contiguous_valid_runs(finite, frames=frames):
         if e - s >= 2:
             out[s:e] = np.gradient(vals[s:e], times_arr[s:e])
     return out
@@ -350,8 +365,9 @@ def imt_timeseries(
 
     # Ensure core IMT keys are evaluated so orientation & shape derivatives work cleanly
     eval_compute = list(wanted_req | {"area", "perimeter", "w102_beta", "isoper", "psi", "q"})
+    allowed_keys = {entry[0] for entry in _output_schema_for_wanted(wanted_req, max_s)}
 
-    def _compute_kinematics(t_vals, area_v, perim_v, beta_v, psi2_v, q_mat):
+    def _compute_kinematics(t_vals, area_v, perim_v, beta_v, psi2_v, q_mat, frames=None):
         k_len = t_vals.size
         if max_s >= 2 and k_len > 0:
             q2_v = q_mat[:, 2]
@@ -359,22 +375,23 @@ def imt_timeseries(
                 np.isfinite(psi2_v.real)
                 & np.isfinite(psi2_v.imag)
                 & np.isfinite(q2_v)
+                & (q2_v > 0.0)
                 & (q2_v >= min_q2_f)
             )
             alpha_raw = np.where(valid_a, 0.5 * np.angle(-psi2_v), np.nan)
-            alpha_unw = _unwrap_pi_periodic(alpha_raw, valid_a)
-            d_alpha_dt = _gradient_contiguous(alpha_unw, t_vals)
+            alpha_unw = _unwrap_pi_periodic(alpha_raw, valid_a, frames=frames)
+            d_alpha_dt = _gradient_contiguous(alpha_unw, t_vals, frames=frames)
         else:
             alpha_raw = np.full(k_len, np.nan, dtype=np.float64)
             alpha_unw = np.full(k_len, np.nan, dtype=np.float64)
             d_alpha_dt = np.full(k_len, np.nan, dtype=np.float64)
 
-        d_area_dt = _gradient_contiguous(area_v, t_vals)
-        d_perim_dt = _gradient_contiguous(perim_v, t_vals)
-        d_beta_dt = _gradient_contiguous(beta_v, t_vals)
+        d_area_dt = _gradient_contiguous(area_v, t_vals, frames=frames)
+        d_perim_dt = _gradient_contiguous(perim_v, t_vals, frames=frames)
+        d_beta_dt = _gradient_contiguous(beta_v, t_vals, frames=frames)
         d_q_dt = np.full((k_len, max_s + 1), np.nan, dtype=np.float64)
         for s in range(max_s + 1):
-            d_q_dt[:, s] = _gradient_contiguous(q_mat[:, s], t_vals)
+            d_q_dt[:, s] = _gradient_contiguous(q_mat[:, s], t_vals, frames=frames)
 
         return {
             "alpha_2": alpha_raw,
@@ -416,7 +433,7 @@ def imt_timeseries(
 
         wanted_eval, _ = _parse_compute_2d(eval_compute)
         stacked = _stack_2d_results(items, nt, max_s, wanted_eval, count_dtype=np.int64)
-        # Prune keys outside user's requested compute set (except derived dynamics)
+        # Prune keys outside user's requested compute schema (preserving derived eigensystems)
         psi2_v = stacked["psi"][:, 2] if (nt > 0 and max_s >= 2) else np.empty(nt, dtype=np.complex128)
         kin = _compute_kinematics(
             t_arr,
@@ -428,7 +445,7 @@ def imt_timeseries(
         )
         frames = np.arange(nt, dtype=np.int64)
 
-        filtered_stacked = {k: v for k, v in stacked.items() if k in wanted_req}
+        filtered_stacked = {k: v for k, v in stacked.items() if k in allowed_keys}
         if return_format == "dict":
             return {"frame": frames, "time": t_arr, **filtered_stacked, **kin}
 
@@ -452,6 +469,73 @@ def imt_timeseries(
 
     # is_labels=True tracked label movie
     wanted_eval, _ = _parse_compute_2d(eval_compute)
+
+    if return_format == "dict":
+        def _eval_frame_lbl_dict(t_i):
+            return imt_label_image(
+                arr[t_i],
+                spacing=spacing,
+                boundary=boundary,
+                method=method,
+                connect=connect,
+                max_s=max_s,
+                xy_order=xy_order,
+                autolabel=autolabel,
+                connectivity=connectivity,
+                compute=eval_compute,
+                center=center,
+                smooth=smooth,
+                smooth_sigma=smooth_sigma,
+                return_format="dict",
+                n_jobs=1,
+            )
+
+        if eff_jobs > 1 and nt > 1:
+            with ThreadPoolExecutor(max_workers=min(eff_jobs, nt)) as ex:
+                frame_dicts = list(ex.map(_eval_frame_lbl_dict, range(nt)))
+        else:
+            frame_dicts = [_eval_frame_lbl_dict(t_i) for t_i in range(nt)]
+
+        if nt == 0:
+            return {}
+
+        grouped = {}
+        for t_i, d_t in enumerate(frame_dicts):
+            t_val = float(t_arr[t_i])
+            for lab_k, item in d_t.items():
+                bucket = grouped.setdefault(int(lab_k), ([], [], []))
+                bucket[0].append(t_i)
+                bucket[1].append(t_val)
+                bucket[2].append(item)
+
+        if not grouped:
+            return {}
+
+        out_dict = {}
+        for lab in sorted(grouped):
+            f_list, t_list, item_list = grouped[lab]
+            frames_lab = np.asarray(f_list, dtype=np.int64)
+            times_lab = np.asarray(t_list, dtype=np.float64)
+            stacked_lab = _stack_2d_results(
+                item_list, len(item_list), max_s, wanted_eval, count_dtype=np.int64
+            )
+            psi2_lab = (
+                stacked_lab["psi"][:, 2]
+                if (frames_lab.size > 0 and max_s >= 2)
+                else np.empty(frames_lab.size, dtype=np.complex128)
+            )
+            kin = _compute_kinematics(
+                times_lab,
+                stacked_lab["area"],
+                stacked_lab["perimeter"],
+                stacked_lab["w102_beta"],
+                psi2_lab,
+                stacked_lab["q"],
+                frames=frames_lab,
+            )
+            filtered_lab = {k: v for k, v in stacked_lab.items() if k in allowed_keys}
+            out_dict[lab] = {"frame": frames_lab, "time": times_lab, **filtered_lab, **kin}
+        return out_dict
 
     def _eval_frame_lbl(t_i):
         return imt_label_image(
@@ -488,8 +572,6 @@ def imt_timeseries(
 
     non_empty = [t_i for t_i, r in enumerate(frame_res) if r["label"].size > 0]
     if nt == 0 or not non_empty:
-        if return_format == "dict":
-            return {}
         cols = {
             "label": np.empty(0, dtype=np.int64),
             "frame": np.empty(0, dtype=np.int64),
@@ -506,7 +588,6 @@ def imt_timeseries(
             cols[f"d_q_{s}_dt"] = np.empty(0, dtype=np.float64)
         return cols if return_format == "arrays" else _flat_columns_to_table(cols)
 
-    all_label_ids = np.unique(np.concatenate([frame_res[t_i]["label"] for t_i in non_empty]))
     frame_chunks = []
     time_chunks = []
     val_chunks = []
@@ -554,6 +635,7 @@ def imt_timeseries(
             sorted_cols["w102_beta"][sl],
             psi2_sub,
             q_sub,
+            frames=sorted_frame[sl],
         )
         alpha_raw[sl] = kin["alpha_2"]
         alpha_unw[sl] = kin["alpha_2_unwrapped"]
@@ -563,27 +645,13 @@ def imt_timeseries(
         d_beta_dt[sl] = kin["d_w102_beta_dt"]
         d_q_dt[sl] = kin["d_q_dt"]
 
-    if return_format == "dict":
-        out_dict = {}
-        for lab, start, count in zip(all_label_ids, group_starts, group_counts):
-            sl = slice(int(start), int(start + count))
-            entry = {
-                "frame": sorted_frame[sl].copy(),
-                "time": sorted_time[sl].copy(),
-                **{k: sorted_cols[k][sl].copy() for k in req_col_names},
-                "alpha_2": alpha_raw[sl].copy(),
-                "alpha_2_unwrapped": alpha_unw[sl].copy(),
-                "d_alpha_2_dt": d_alpha_dt[sl].copy(),
-                "d_area_dt": d_area_dt[sl].copy(),
-                "d_perimeter_dt": d_perim_dt[sl].copy(),
-                "d_w102_beta_dt": d_beta_dt[sl].copy(),
-                "d_q_dt": d_q_dt[sl].copy(),
-            }
-            out_dict[int(lab)] = entry
-        return out_dict
-
+    label_dtype = (
+        np.uint64
+        if sorted_label.dtype == np.uint64 and int(sorted_label.max()) >= (1 << 63)
+        else np.int64
+    )
     cols = {
-        "label": np.ascontiguousarray(sorted_label, dtype=np.int64),
+        "label": np.ascontiguousarray(sorted_label, dtype=label_dtype),
         "frame": np.ascontiguousarray(sorted_frame, dtype=np.int64),
         "time": np.ascontiguousarray(sorted_time, dtype=np.float64),
         **{k: np.ascontiguousarray(sorted_cols[k]) for k in req_col_names},
