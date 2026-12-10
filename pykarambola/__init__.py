@@ -48,4 +48,7 @@ from .imt2d import (
     cross_compartment_invariants,
     imt_stack_2d,
     imt_timeseries,
+    imt_gradient_map,
+    imt_gradient_multiscale,
+    imt_gradient_label_image,
 )

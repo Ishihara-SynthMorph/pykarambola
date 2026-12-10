@@ -3720,6 +3720,11 @@ from .imt2d_filtration import (  # noqa: E402
     imt_quantile_filtration,
     imt_sdf_filtration,
 )
+from .imt2d_gradient import (  # noqa: E402
+    imt_gradient_label_image,
+    imt_gradient_map,
+    imt_gradient_multiscale,
+)
 from .imt2d_series import (  # noqa: E402
     imt_stack_2d,
     imt_timeseries,
@@ -3737,6 +3742,9 @@ from .imt2d_tissue import (  # noqa: E402
 __all__ = [
     'clip_polygon_convex',
     'cross_compartment_invariants',
+    'imt_gradient_label_image',
+    'imt_gradient_map',
+    'imt_gradient_multiscale',
     'imt_image',
     'imt_label_image',
     'imt_pointpattern',
