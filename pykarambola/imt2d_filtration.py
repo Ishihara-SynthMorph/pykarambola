@@ -12,8 +12,6 @@ dependencies:
 """
 
 from concurrent.futures import ThreadPoolExecutor
-import os
-import warnings
 
 import numpy as np
 from scipy.ndimage import (
@@ -29,8 +27,6 @@ from .imt2d import (
     _parse_n_jobs,
     _parse_return_format,
     _parse_spacing,
-    _parse_thresholds,
-    _periodic_union_find_components,
     _validate_max_s,
     imt_image,
 )
@@ -73,6 +69,37 @@ def _parse_radii(radii, normalize):
     return arr.copy()
 
 
+def _mask_to_directional_sdf_xy(mask_xy, dx, dy):
+    """Build exact directional half-pixel-centered Euclidean SDF from boolean mask."""
+    m = np.asarray(mask_xy, dtype=bool)
+    if not np.any(m):
+        return np.full(m.shape, -max(dx, dy), dtype=np.float64)
+    if np.all(m):
+        return np.full(m.shape, max(dx, dy), dtype=np.float64)
+
+    if abs(dx - dy) <= 1e-12 * max(dx, dy):
+        h = 0.5 * (dx + dy)
+        edt_in = _ndimage_edt(m, sampling=(dx, dy))
+        edt_out = _ndimage_edt(~m, sampling=(dx, dy))
+        return np.where(m, edt_in - 0.5 * h, -(edt_out - 0.5 * h))
+
+    edt_in, idx_in = _ndimage_edt(m, sampling=(dx, dy), return_indices=True)
+    edt_out, idx_out = _ndimage_edt(~m, sampling=(dx, dy), return_indices=True)
+    nx, ny = m.shape
+    gx = np.arange(nx, dtype=np.float64)[:, None]
+    gy = np.arange(ny, dtype=np.float64)[None, :]
+
+    def _half_step(edt_arr, idx_arr, active):
+        ux = np.where(active, (gx - idx_arr[0]) * dx, 0.0)
+        uy = np.where(active, (gy - idx_arr[1]) * dy, 0.0)
+        d_safe = np.where(active & (edt_arr > 0.0), edt_arr, 1.0)
+        return 0.5 * np.hypot((ux / d_safe) * dx, (uy / d_safe) * dy)
+
+    hs_in = _half_step(edt_in, idx_in, m)
+    hs_out = _half_step(edt_out, idx_out, ~m)
+    return np.where(m, edt_in - hs_in, -(edt_out - hs_out))
+
+
 def _probability_to_sdf_xy(prob_xy, dx, dy, smooth_sigma, pad_x, pad_y):
     """Convert a [0, 1] probability map in (nx, ny) order into a padded Euclidean SDF."""
     p_pad = np.pad(
@@ -82,53 +109,69 @@ def _probability_to_sdf_xy(prob_xy, dx, dy, smooth_sigma, pad_x, pad_y):
         constant_values=0.0,
     )
     fg = p_pad >= 0.5
+    h = float(np.sqrt(dx * dy))
     if not np.any(fg):
-        h = float(np.sqrt(dx * dy))
         return -np.full_like(p_pad, float(max(pad_x * dx, pad_y * dy)) + h, dtype=np.float64)
 
-    h = float(np.sqrt(dx * dy))
-    edt_in = _ndimage_edt(fg, sampling=(dx, dy))
-    edt_out = _ndimage_edt(~fg, sampling=(dx, dy))
-    sdf = np.where(fg, edt_in - 0.5 * h, -(edt_out - 0.5 * h))
+    sdf = _mask_to_directional_sdf_xy(fg, dx, dy)
 
-    # Refine narrow 1-pixel transition band when smooth continuous probabilities exist
+    # Refine strict 4-connected transition band when strong smooth probability gradients exist
     soft = (p_pad > 0.02) & (p_pad < 0.98)
-    boundary_band = soft & ((fg & (edt_in <= 1.25 * max(dx, dy))) | (~fg & (edt_out <= 1.25 * max(dx, dy))))
+    has_bg_nbr = np.zeros_like(fg)
+    has_bg_nbr[1:, :] |= ~fg[:-1, :]
+    has_bg_nbr[:-1, :] |= ~fg[1:, :]
+    has_bg_nbr[:, 1:] |= ~fg[:, :-1]
+    has_bg_nbr[:, :-1] |= ~fg[:, 1:]
+
+    has_fg_nbr = np.zeros_like(fg)
+    has_fg_nbr[1:, :] |= fg[:-1, :]
+    has_fg_nbr[:-1, :] |= fg[1:, :]
+    has_fg_nbr[:, 1:] |= fg[:, :-1]
+    has_fg_nbr[:, :-1] |= fg[:, 1:]
+
+    boundary_band = soft & ((fg & has_bg_nbr) | (~fg & has_fg_nbr))
     if np.any(boundary_band):
         gx, gy = np.gradient(p_pad, dx, dy)
         gmag = np.hypot(gx, gy)
-        use = boundary_band & (gmag > 1e-6)
+        use = boundary_band & (gmag > 0.05 / max(dx, dy))
         if np.any(use):
-            sub = np.clip((p_pad[use] - 0.5) / gmag[use], -1.25 * max(dx, dy), 1.25 * max(dx, dy))
-            sdf[use] = sub
+            max_step = 2.0 * np.abs(sdf[use])
+            raw_sub = (p_pad[use] - 0.5) / gmag[use]
+            sdf[use] = np.where(
+                fg[use],
+                np.clip(raw_sub, 0.0, max_step),
+                np.clip(raw_sub, -max_step, 0.0),
+            )
 
     if smooth_sigma > 0.0:
         sdf_sm = _ndimage_gaussian_filter(sdf, sigma=(smooth_sigma, smooth_sigma), mode="nearest")
         band = max(2.5 * h, 3.0 * smooth_sigma * h)
         alpha = np.exp(-0.5 * (sdf / band) ** 2)
-        sdf = alpha * sdf_sm + (1.0 - alpha) * sdf
+        sdf_blend = alpha * sdf_sm + (1.0 - alpha) * sdf
+        if np.max(sdf_blend) > 0.0:
+            sdf = sdf_blend
     return sdf
 
 
 def _binary_mask_to_sdf_xy(mask_xy, dx, dy, smooth_sigma):
-    """Build a half-pixel-centered Euclidean SDF from a padded boolean mask."""
+    """Build a directional half-pixel-centered Euclidean SDF from a padded boolean mask."""
+    sdf = _mask_to_directional_sdf_xy(mask_xy, dx, dy)
     h = float(np.sqrt(dx * dy))
-    edt_in = _ndimage_edt(mask_xy, sampling=(dx, dy))
-    edt_out = _ndimage_edt(~mask_xy, sampling=(dx, dy))
-    sdf = np.where(mask_xy, edt_in - 0.5 * h, -(edt_out - 0.5 * h))
-    if smooth_sigma > 0.0:
+    if smooth_sigma > 0.0 and np.any(mask_xy):
         sdf_sm = _ndimage_gaussian_filter(sdf, sigma=(smooth_sigma, smooth_sigma), mode="nearest")
         band = max(2.5 * h, 3.0 * smooth_sigma * h)
         alpha = np.exp(-0.5 * (sdf / band) ** 2)
-        sdf = alpha * sdf_sm + (1.0 - alpha) * sdf
+        sdf_blend = alpha * sdf_sm + (1.0 - alpha) * sdf
+        if np.max(sdf_blend) > 0.0:
+            sdf = sdf_blend
     return sdf
 
 
-def _sdf_summary_schema(radii_arr, max_s, include_label=True):
+def _sdf_summary_schema(radii_arr, max_s, include_label=True, label_dtype=np.int64):
     """Deterministic ordered list of (col_name, dtype) pairs for summarize=True."""
     cols = []
     if include_label:
-        cols.append(("label", np.int64))
+        cols.append(("label", label_dtype))
     cols.extend([
         ("area", np.float64),
         ("perimeter", np.float64),
@@ -183,7 +226,7 @@ def _sdf_curves_to_table(cols, max_s, has_label):
     total = n_obj * t_len
     flat = {}
     if has_label:
-        flat["label"] = np.repeat(cols["label"].astype(np.int64), t_len)
+        flat["label"] = np.repeat(cols["label"], t_len)
     flat["radius_idx"] = (
         np.tile(np.arange(t_len, dtype=np.int64), n_obj) if n_obj > 0 else np.empty(0, dtype=np.int64)
     )
@@ -421,14 +464,15 @@ def _compute_single_sdf_curves_and_summary(
         u_pos = r_phys[pos_mask] / r_in
         y_frac = areas[pos_mask] / a0
         keep = (u_pos > 0.0) & (u_pos < 1.0)
-        u_mid = u_pos[keep]
-        y_mid = y_frac[keep]
-        ord_p = np.argsort(u_mid)
-        u_curve = np.concatenate([[0.0], u_mid[ord_p], [1.0]])
-        y_curve = np.concatenate([[1.0], y_mid[ord_p], [0.0]])
-        out["erosion_area_auc"] = float(_trapezoid(y_curve, u_curve))
-    elif a0 > 0.0 and r_in > 0.0:
-        out["erosion_area_auc"] = 0.5
+        if np.any(keep):
+            u_mid = u_pos[keep]
+            y_mid = y_frac[keep]
+            ord_p = np.argsort(u_mid)
+            u_curve = np.concatenate([[0.0], u_mid[ord_p], [1.0]])
+            y_curve = np.concatenate([[1.0], y_mid[ord_p], [0.0]])
+            out["erosion_area_auc"] = float(_trapezoid(y_curve, u_curve))
+        else:
+            out["erosion_area_auc"] = np.nan
     else:
         out["erosion_area_auc"] = np.nan
 
@@ -467,6 +511,7 @@ def imt_sdf_filtration(
     *,
     radii=None,
     normalize="auto",
+    input_type="auto",
     spacing=(1.0, 1.0),
     max_s=6,
     smooth_sigma=0.7,
@@ -488,7 +533,7 @@ def imt_sdf_filtration(
     Parameters
     ----------
     image_or_labels : (H, W) or (W, H) array_like
-        2D integer/boolean label mask or continuous probability/SDF float image.
+        2D integer/boolean label mask or continuous probability/logit/SDF image.
     radii : 1D sequence of float or None, optional
         Threshold radii to sweep. Under ``normalize='auto'``, defaults to
         ``(-0.4, -0.2, -0.1, 0.0, 0.2, 0.4, 0.6, 0.8)`` where negative values
@@ -497,6 +542,13 @@ def imt_sdf_filtration(
         in physical units directly.
     normalize : {'auto', None}, optional
         Scale-normalization mode (default ``'auto'``).
+    input_type : {'auto', 'mask', 'probability', 'logit', 'sdf'}, optional
+        Interpretation of ``image_or_labels`` (default ``'auto'``).
+        Under ``'auto'``, boolean/integer arrays are treated as label masks,
+        float arrays in ``[0, 1]`` as foreground probabilities, and float arrays
+        extending outside ``[0, 1]`` as signed Euclidean SDFs (positive inside).
+        Pass ``'logit'`` to apply logistic sigmoid before SDF construction, or
+        ``'sdf'`` to force SDF interpretation even when values lie in ``[0, 1]``.
     spacing : float or 2-tuple of float, optional
         Pixel spacing matching input array order. Default ``(1.0, 1.0)``.
     max_s : int, optional
@@ -538,6 +590,11 @@ def imt_sdf_filtration(
         raise ValueError(f"max_s must be >= 2 when summarize=True, got {max_s}")
     dx, dy = _parse_spacing(spacing, xy_order)
     radii_arr = _parse_radii(radii, normalize)
+    valid_input_types = ("auto", "mask", "probability", "logit", "sdf")
+    if input_type not in valid_input_types:
+        raise ValueError(
+            f"input_type must be one of {valid_input_types}, got {input_type!r}"
+        )
     _parse_flags(method, "white", connect)
     return_format = _parse_return_format(return_format)
     eff_jobs = _parse_n_jobs(n_jobs)
@@ -555,9 +612,21 @@ def imt_sdf_filtration(
     if np.issubdtype(arr.dtype, np.complexfloating) or arr.dtype == object:
         raise ValueError(f"image_or_labels has unsupported dtype {arr.dtype}")
 
-    is_label_input = bool(
+    is_bool_or_int = bool(
         np.issubdtype(arr.dtype, np.bool_) or np.issubdtype(arr.dtype, np.integer)
     )
+    if input_type == "mask":
+        if not is_bool_or_int:
+            if not (np.all(np.isfinite(arr)) and np.all((arr == 0.0) | (arr == 1.0))):
+                raise ValueError(
+                    "input_type='mask' requires boolean, integer, or binary {0, 1} float values"
+                )
+            arr = arr != 0
+        is_label_input = True
+    elif input_type == "auto":
+        is_label_input = is_bool_or_int
+    else:
+        is_label_input = False
 
     if not is_label_input:
         if autolabel:
@@ -566,16 +635,26 @@ def imt_sdf_filtration(
         if not np.all(np.isfinite(arr_f)):
             raise ValueError("continuous input image contains non-finite values")
         arr_xy = arr_f if xy_order else arr_f.T
-        min_v = float(np.min(arr_xy)) if arr_xy.size > 0 else 0.0
-        max_v = float(np.max(arr_xy)) if arr_xy.size > 0 else 0.0
 
-        def _make_float_sdf(extra_pad_phys):
-            d_est = max(0.0, float(extra_pad_phys))
-            if min_v >= 0.0 and max_v <= 1.0:
-                px = int(np.ceil(d_est / dx)) + int(np.ceil(4.0 * smooth_sigma)) + 4
-                py = int(np.ceil(d_est / dy)) + int(np.ceil(4.0 * smooth_sigma)) + 4
-                return _probability_to_sdf_xy(arr_xy, dx, dy, smooth_sigma, px, py)
-            # Signed continuous field (SDF / logit): extend linearly outward only if needed
+        if input_type == "probability":
+            if arr_xy.size > 0 and (float(np.min(arr_xy)) < 0.0 or float(np.max(arr_xy)) > 1.0):
+                raise ValueError("input_type='probability' requires all values in [0, 1]")
+            use_prob_sdf = True
+        elif input_type == "logit":
+            arr_xy = np.where(
+                arr_xy >= 0.0,
+                1.0 / (1.0 + np.exp(-arr_xy)),
+                np.exp(arr_xy) / (1.0 + np.exp(arr_xy)),
+            )
+            use_prob_sdf = True
+        elif input_type == "sdf":
+            use_prob_sdf = False
+        else:
+            min_v = float(np.min(arr_xy)) if arr_xy.size > 0 else 0.0
+            max_v = float(np.max(arr_xy)) if arr_xy.size > 0 else 0.0
+            use_prob_sdf = min_v >= 0.0 and max_v <= 1.0
+
+        def _pad_sdf_linear_xy(d_est):
             if arr_xy.size == 0:
                 return arr_xy
             border_vals = np.concatenate([
@@ -592,6 +671,14 @@ def imt_sdf_filtration(
             inner_mask[px:px + arr_xy.shape[0], py:py + arr_xy.shape[1]] = True
             out_d = _ndimage_edt(~inner_mask, sampling=(dx, dy))
             return np.where(inner_mask, padded, padded - out_d)
+
+        def _make_float_sdf(extra_pad_phys):
+            d_est = max(0.0, float(extra_pad_phys))
+            if use_prob_sdf:
+                px = int(np.ceil(d_est / dx)) + int(np.ceil(4.0 * smooth_sigma)) + 4
+                py = int(np.ceil(d_est / dy)) + int(np.ceil(4.0 * smooth_sigma)) + 4
+                return _probability_to_sdf_xy(arr_xy, dx, dy, smooth_sigma, px, py)
+            return _pad_sdf_linear_xy(d_est)
 
         max_neg = max(0.0, float(-np.min(radii_arr)))
         if normalize == "auto":
@@ -664,9 +751,14 @@ def imt_sdf_filtration(
         return cols if return_format == "arrays" else _sdf_curves_to_table(cols, max_s, has_label=True)
 
     vals = lbl_xy[nz_x, nz_y]
-    unique_labels = np.unique(vals).astype(np.int64)
+    unique_labels, inv = np.unique(vals, return_inverse=True)
+    label_dtype = (
+        np.uint64
+        if unique_labels.dtype == np.uint64 and int(unique_labels.max()) >= (1 << 63)
+        else np.int64
+    )
+    unique_labels = unique_labels.astype(label_dtype, copy=False)
     n_lab = int(unique_labels.size)
-    inv = np.searchsorted(unique_labels, vals)
     x_min = np.full(n_lab, nx, dtype=np.int64)
     x_max = np.full(n_lab, -1, dtype=np.int64)
     y_min = np.full(n_lab, ny, dtype=np.int64)
@@ -681,10 +773,10 @@ def imt_sdf_filtration(
     smooth_pad_base = int(np.ceil(4.0 * smooth_sigma)) + 4
 
     def _eval_label(k):
-        lab_int = int(unique_labels[k])
+        lab_val = unique_labels[k]
         bx0, bx1 = int(x_min[k]), int(x_max[k]) + 1
         by0, by1 = int(y_min[k]), int(y_max[k]) + 1
-        sub_mask = lbl_xy[bx0:bx1, by0:by1] == lab_int
+        sub_mask = lbl_xy[bx0:bx1, by0:by1] == lab_val
 
         def _make_label_sdf(d_phys):
             pad_x = int(np.ceil(max(0.0, float(d_phys)) / dx)) + smooth_pad_base
@@ -721,8 +813,8 @@ def imt_sdf_filtration(
         return {int(unique_labels[k]): items[k] for k in range(n_lab)}
 
     if summarize:
-        schema = _sdf_summary_schema(radii_arr, max_s, include_label=True)
-        cols = {"label": unique_labels.astype(np.int64)}
+        schema = _sdf_summary_schema(radii_arr, max_s, include_label=True, label_dtype=label_dtype)
+        cols = {"label": unique_labels}
         for col_name, dt in schema:
             if col_name == "label":
                 continue
@@ -730,9 +822,8 @@ def imt_sdf_filtration(
         return cols if return_format == "arrays" else _flat_columns_to_table(cols)
 
     # Stacked curves output for summarize=False
-    t_len = radii_arr.size
     cols = {
-        "label": unique_labels.astype(np.int64),
+        "label": unique_labels,
         "radii_norm": radii_arr.copy(),
         "radii_phys": np.stack([it["radii_phys"] for it in items], axis=0),
         "area": np.stack([it["area"] for it in items], axis=0),
@@ -756,7 +847,7 @@ def imt_quantile_filtration(
     quantiles=None,
     mask=None,
     spacing=(1.0, 1.0),
-    boundary=0.0,
+    boundary="auto",
     method="interpolated",
     analyze="white",
     connect="white",
@@ -783,7 +874,11 @@ def imt_quantile_filtration(
         outside which pixels are clamped to background.
     spacing : float or 2-tuple of float, optional
         Physical pixel spacing matching ``image.shape`` order.
-    boundary, method, analyze, connect, max_s, xy_order, compute
+    boundary : 'auto', float, 'periodic', or None, optional
+        Boundary padding passed to :func:`imt_image`. Default ``'auto'`` pads
+        outside the image with a background fill value strictly separated from
+        all image intensities for the chosen ``analyze`` phase.
+    method, analyze, connect, max_s, xy_order, compute
         Forwarded to :func:`imt_image`.
     summarize : bool, optional
         If True, attach summary scalars across the quantile sweep (``area_auc``,
@@ -822,20 +917,24 @@ def imt_quantile_filtration(
         vals = arr[m]
         if vals.size == 0:
             raise ValueError("mask selects zero foreground pixels")
-        fill_val = (float(np.max(vals)) + 1.0) if analyze_black else (float(np.min(vals)) - 1.0)
-        work = np.where(m, arr, fill_val)
     else:
         vals = arr.ravel()
         if vals.size == 0:
             raise ValueError("image is empty")
-        work = arr
+
+    val_min = float(np.min(vals))
+    val_max = float(np.max(vals))
+    span = max(val_max - val_min, max(abs(val_min), abs(val_max)) * 1e-6, 1e-12)
+    fill_val = (val_max + span) if analyze_black else (val_min - span)
+    work = np.where(m, arr, fill_val) if mask is not None else arr
+    eff_boundary = fill_val if (isinstance(boundary, str) and boundary == "auto") else boundary
 
     thresholds = np.quantile(vals, q_arr).astype(np.float64)
     res = imt_image(
         work,
         threshold=thresholds,
         spacing=spacing,
-        boundary=boundary,
+        boundary=eff_boundary,
         method=method,
         analyze=analyze,
         connect=connect,
@@ -847,15 +946,25 @@ def imt_quantile_filtration(
     res["thresholds"] = thresholds.copy()
 
     if summarize:
+        def _safe_nanmean(a):
+            af = np.asarray(a, dtype=np.float64)
+            fin = np.isfinite(af)
+            return float(np.mean(af[fin])) if np.any(fin) else np.nan
+
         ord_q = np.argsort(q_arr)
         q_sorted = q_arr[ord_q]
-        a_curve = res["area"][ord_q]
-        res["area_auc"] = float(_trapezoid(a_curve, q_sorted)) if q_sorted.size >= 2 else float(a_curve[0])
-        res["perimeter_mean"] = float(np.nanmean(res["perimeter"]))
-        res["w102_beta_mean"] = float(np.nanmean(res["w102_beta"]))
-        res["isoper_mean"] = float(np.nanmean(res["isoper"]))
-        for s in range(2, max_s + 1):
-            res[f"q_{s}_mean"] = float(np.nanmean(res["q"][:, s]))
+        if "area" in res:
+            a_curve = res["area"][ord_q]
+            res["area_auc"] = float(_trapezoid(a_curve, q_sorted)) if q_sorted.size >= 2 else float(a_curve[0])
+        if "perimeter" in res:
+            res["perimeter_mean"] = _safe_nanmean(res["perimeter"])
+        if "w102_beta" in res:
+            res["w102_beta_mean"] = _safe_nanmean(res["w102_beta"])
+        if "isoper" in res:
+            res["isoper_mean"] = _safe_nanmean(res["isoper"])
+        if "q" in res:
+            for s in range(2, max_s + 1):
+                res[f"q_{s}_mean"] = _safe_nanmean(res["q"][:, s])
         if "euler" in res:
             e_sorted = res["euler"][ord_q]
             res["euler_total_variation"] = (

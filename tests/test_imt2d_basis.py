@@ -497,3 +497,67 @@ class TestMultiThresholdAndPointPatternAll:
         res_small = imt_pointpattern([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]], max_s=6, compute="all")
         assert res_small["w020"].shape == (3, 2, 2)
         assert np.all(np.isnan(res_small["euler"]))
+
+
+class TestBatch1CoreFixes:
+    def test_centroid_area_isolated_beta_and_eccentric_ring_w220(self):
+        sq = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        assert imt_polygon(sq, compute=["w120_beta"], center="centroid_area")["w120_beta"] == pytest.approx(1.0)
+        assert imt_polygon(sq, compute=["w220_beta"], center="centroid_area")["w220_beta"] == pytest.approx(1.0)
+
+        # L-shape image & label image (single-pass path for w120_beta)
+        l_mask = np.zeros((10, 10), dtype=np.int32)
+        l_mask[2:8, 2:4] = 1
+        l_mask[6:8, 2:7] = 1
+        for k in ("w120_beta", "w220_beta"):
+            r_img = imt_image(l_mask.astype(float), compute=[k], center="centroid_area")
+            r_img_all = imt_image(l_mask.astype(float), compute="all", center="centroid_area")
+            assert r_img[k] == pytest.approx(r_img_all[k], rel=1e-13)
+
+        r_lbl = imt_label_image(l_mask, compute=["w120_beta"], center="centroid_area")[1]
+        r_lbl_all = imt_label_image(l_mask, compute="all", center="centroid_area")[1]
+        assert r_lbl["w120_beta"] == pytest.approx(r_lbl_all["w120_beta"], rel=1e-13)
+
+        r_pp = imt_pointpattern(
+            [[1.0, 1.0], [3.0, 1.0], [1.0, 3.0], [3.0, 3.0]],
+            box=4.0,
+            compute=["w120_beta"],
+            center="centroid_area",
+        )
+        assert np.allclose(r_pp["w120_beta"], 1.0, atol=1e-13)
+
+        # Eccentric ring (w200 == 0, w210 != 0) falls back to c0_loc under reference_centroid
+        yy, xx = np.ogrid[:36, :36]
+        ring = (
+            ((yy - 18) ** 2 + (xx - 18) ** 2 <= 12 ** 2)
+            & ((yy - 22) ** 2 + (xx - 18) ** 2 >= 4 ** 2)
+        ).astype(np.float64)
+        r_sub = imt_image(ring, compute=["w220", "w220_beta"], center="reference_centroid")
+        r_all = imt_image(ring, compute="all", center="reference_centroid")
+        assert r_all["w200"] == 0.0
+        assert np.allclose(r_sub["w220"], r_all["w220"], rtol=1e-13, atol=1e-13)
+        assert r_sub["w220_beta"] == pytest.approx(r_all["w220_beta"], rel=1e-13)
+
+    def test_small_scale_invariance_and_open_boundary_curvature_symmetry(self):
+        base_rect = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.3], [0.0, 0.3]])
+        r_ref = imt_polygon(base_rect, compute="all")
+        for scale in (1e-4, 1e-7):
+            r_sc = imt_polygon(base_rect * scale, compute="all")
+            for k in ("w020_beta", "w120_beta", "w220_beta", "w020_w102_angle", "w020_w102_align"):
+                assert r_sc[k] == pytest.approx(r_ref[k], rel=1e-12, abs=1e-12)
+            assert r_sc["bispectrum_w020"] == pytest.approx(r_ref["bispectrum_w020"], rel=1e-12, abs=1e-12)
+            assert np.allclose(r_sc["w020"], r_ref["w020"] * (scale ** 4), rtol=1e-12)
+
+        rect_img = np.zeros((16, 16), dtype=np.float64)
+        rect_img[4:12, 5:10] = 1.0
+        r_img1 = imt_image(rect_img, spacing=(1.0, 1.0), compute="all")
+        r_img_small = imt_image(rect_img, spacing=(1e-4, 1e-4), compute="all")
+        for k in ("w020_beta", "w120_beta", "w220_beta", "w020_w102_align"):
+            assert r_img_small[k] == pytest.approx(r_img1[k], rel=1e-12, abs=1e-12)
+
+        # Open border-touching symmetric image must preserve x <-> y symmetry in w210 and w220
+        sym = np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.float64)
+        r_sym = imt_image(sym, threshold=0.5, boundary=None, compute=["w200", "w210", "w220"], center=None)
+        assert r_sym["w210"][0] == pytest.approx(r_sym["w210"][1], abs=1e-14)
+        assert r_sym["w220"][0, 0] == pytest.approx(r_sym["w220"][1, 1], abs=1e-14)
+

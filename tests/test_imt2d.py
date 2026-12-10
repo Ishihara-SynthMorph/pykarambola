@@ -917,6 +917,35 @@ class TestImtPointPattern:
         with pytest.raises(ValueError):
             imt_pointpattern([[np.nan, 0.5]])
 
+    def test_duplicate_seeds_direct_voronoi(self):
+        pts = np.array([
+            [1.0, 1.0],
+            [9.0, 1.0],
+            [9.0, 9.0],
+            [1.0, 9.0],
+            [5.0, 5.0],
+            [5.0, 5.0],  # duplicate interior seed
+        ], dtype=np.float64)
+
+        for comp in ("imt", "moments"):
+            res_open = imt_pointpattern(pts, compute=comp)
+            assert np.isfinite(res_open["area"][4]) if comp == "imt" else np.isfinite(res_open["w020"][4, 0, 0])
+            if comp == "imt":
+                assert res_open["area"][4] > 0.0
+                assert res_open["area"][5] == 0.0
+                assert res_open["perimeter"][5] == 0.0
+            else:
+                assert np.allclose(res_open["w020"][5], 0.0)
+
+            res_box = imt_pointpattern(pts, box=(10.0, 10.0), compute=comp)
+            if comp == "imt":
+                assert np.sum(res_box["area"]) == pytest.approx(100.0, rel=1e-12)
+                assert res_box["area"][4] > 0.0
+                assert res_box["area"][5] == 0.0
+            else:
+                assert np.all(np.isfinite(res_box["w020"]))
+                assert np.allclose(res_box["w020"][5], 0.0)
+
 
 # ---------------------------------------------------------------------------
 # 6. 2D vs. 3D extruded-prism consistency check

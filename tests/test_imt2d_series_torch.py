@@ -176,6 +176,8 @@ class _FakeF:
         # Match torch 2D spatial pad order (left, right, top, bottom) on last 2 dims
         l, r, t, b = pad
         pad_width = [(0, 0)] * (x.ndim - 2) + [(t, b), (l, r)]
+        if mode == "replicate":
+            return _FakeTensor(np.pad(x._arr, pad_width, mode="edge"))
         return _FakeTensor(np.pad(x._arr, pad_width, mode=mode, constant_values=value))
 
 
@@ -328,6 +330,64 @@ class TestImtTimeseries:
         assert all(v.shape == (0,) for v in ea.values())
         assert et.dtype == t_tab.dtype and et.shape == (0,)
 
+    def test_moments_eigensystems_gap_splitting_min_q2_zero_and_structured_label_dict(self):
+        # 1) compute="moments" preserves derived eigensystems across dict/arrays/table
+        ell_movie = np.stack(
+            [_soft_ellipse((56, 56), (28.0, 28.0), rx=16.0, ry=8.0, angle=0.2 * t) for t in range(4)],
+            axis=0,
+        )
+        m_dict = imt_timeseries(ell_movie, compute="moments", return_format="dict")
+        m_arr = imt_timeseries(ell_movie, compute="moments", return_format="arrays")
+        m_tab = imt_timeseries(ell_movie, compute="moments", return_format="table")
+        assert "w020_eigvals" in m_dict and m_dict["w020_eigvals"].shape == (4, 2)
+        assert "w020_eigvecs" in m_dict and m_dict["w020_eigvecs"].shape == (4, 2, 2)
+        assert "w020_eigval_0" in m_arr and "w020_eigvec_0_x" in m_arr
+        assert set(m_tab.dtype.names) == set(m_arr.keys())
+
+        # 2) Isotropic 4-fold symmetric square (q2 == 0.0 identically) with min_q2=0.0 gives NaN orientation
+        sym_sq = np.zeros((32, 32), dtype=np.float64)
+        sym_sq[8:24, 8:24] = 1.0
+        sq_movie = np.stack([sym_sq] * 4, axis=0)
+        res_iso0 = imt_timeseries(sq_movie, min_q2=0.0, dt=0.5, return_format="dict")
+        assert np.all(res_iso0["q"][:, 2] == 0.0)
+        assert np.all(np.isnan(res_iso0["alpha_2"]))
+        assert np.all(np.isnan(res_iso0["d_alpha_2_dt"]))
+
+        # 3) Missing-frame gap splits unwrap & gradients (no bridging across missing frames)
+        # Object 1 at frames [0, 1, 2, 6, 7] jumping angle across gap; Object 2 at [0, 1, 2, 5] isolated frame 5
+        lbl_gap = np.zeros((8, 84, 84), dtype=np.int32)
+        angles_1 = {0: 0.40, 1: 0.45, 2: 0.48, 6: -0.45, 7: -0.40}
+        for t_i, ang in angles_1.items():
+            lbl_gap[t_i, _ellipse_mask((84, 84), (24.0, 42.0), rx=15.0, ry=6.0, angle=ang)] = 1
+        for t_i in (0, 1, 2, 5):
+            lbl_gap[t_i, _ellipse_mask((84, 84), (60.0, 42.0), rx=12.0 + t_i * 0.4, ry=6.0, angle=0.1 * t_i)] = 2
+
+        g_dic = imt_timeseries(lbl_gap, is_labels=True, dt=1.0, compute="all", max_s=4, return_format="dict")
+        g_arr = imt_timeseries(lbl_gap, is_labels=True, dt=1.0, compute="all", max_s=4, return_format="arrays")
+
+        # Label 1 frame 6 starts a new principal-branch run (|alpha| <= pi/2), NOT shifted by -pi across gap
+        assert abs(g_dic[1]["alpha_2_unwrapped"][3]) <= 0.5 * np.pi + 1e-12
+        assert np.allclose(g_dic[1]["alpha_2_unwrapped"][3:], g_dic[1]["alpha_2"][3:])
+        # Label 2 isolated frame 5 (index 3) has NaN derivatives
+        assert np.isnan(g_dic[2]["d_area_dt"][3])
+        assert np.isnan(g_dic[2]["d_alpha_2_dt"][3])
+
+        # Structured dict arrays match is_labels=False dict shape conventions
+        assert g_dic[1]["psi"].shape == (5, 5)
+        assert g_dic[1]["q"].shape == (5, 5)
+        assert g_dic[1]["w020"].shape == (5, 2, 2)
+        assert g_dic[1]["w020_eigvals"].shape == (5, 2)
+        assert np.allclose(g_arr["d_area_dt"][g_arr["label"] == 1], g_dic[1]["d_area_dt"], equal_nan=True)
+
+        # High-bit uint64 labels preserved in imt_timeseries
+        high_id = np.uint64((1 << 63) + 17)
+        u64_movie = np.where(lbl_gap == 1, high_id, np.uint64(0)).astype(np.uint64)
+        u64_arr = imt_timeseries(u64_movie, is_labels=True, dt=1.0, max_s=2, return_format="arrays")
+        u64_dic = imt_timeseries(u64_movie, is_labels=True, dt=1.0, max_s=2, return_format="dict")
+        assert u64_arr["label"].dtype == np.uint64
+        assert int(u64_arr["label"][0]) == int(high_id)
+        assert int(high_id) in u64_dic
+
 
 class TestImt2dTorch:
     def test_lazy_import_safety_and_missing_torch_error(self, monkeypatch):
@@ -467,7 +527,11 @@ class TestImt2dTorch:
             _soft_ellipse((16, 16), (8.0, 8.0), rx=5.0, ry=3.0, width=1.0),
             dtype=torch.float64,
         )
-        pred = (0.2 * torch.ones((16, 16), dtype=torch.float64)).requires_grad_(True)
+        pred = torch.tensor(
+            _soft_ellipse((16, 16), (8.0, 8.0), rx=4.0, ry=4.0, width=1.2),
+            dtype=torch.float64,
+            requires_grad=True,
+        )
         loss = imt2d_torch.imt_shape_loss_torch(pred, target, max_s=4, temperature=0.25)
         loss.backward()
         assert torch.all(torch.isfinite(pred.grad))
@@ -480,3 +544,122 @@ class TestImt2dTorch:
         loss_dict.backward()
         assert torch.all(torch.isfinite(pred_dict.grad))
         assert float(pred_dict.grad.abs().sum()) > 0.0
+
+    def test_batch5_validation_dtypes_invariance_flat_fields_and_shape_loss(self):
+        torch = pytest.importorskip("torch")
+
+        # 1) Validation errors (eps, temperature, threshold, complex tensors)
+        pts = torch.tensor([[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]], dtype=torch.float64)
+        fld = torch.zeros((8, 8), dtype=torch.float64)
+        for bad_pos in (0.0, -1.0, float("nan"), float("inf"), True):
+            with pytest.raises(ValueError, match="eps"):
+                imt2d_torch.imt_polygon_torch(pts, eps=bad_pos)
+            with pytest.raises(ValueError, match="eps"):
+                imt2d_torch.imt_image_torch(fld, eps=bad_pos)
+            with pytest.raises(ValueError, match="temperature"):
+                imt2d_torch.imt_image_torch(fld, temperature=bad_pos)
+        for bad_thr in (float("nan"), float("inf"), False):
+            with pytest.raises(ValueError, match="threshold"):
+                imt2d_torch.imt_image_torch(fld, threshold=bad_thr, temperature=0.25)
+
+        with pytest.raises(ValueError, match="real-valued"):
+            imt2d_torch.imt_polygon_torch(torch.zeros((4, 2), dtype=torch.complex128))
+        with pytest.raises(ValueError, match="real-valued"):
+            imt2d_torch.imt_image_torch(torch.zeros((8, 8), dtype=torch.complex64))
+
+        # 2) float16 and bfloat16 promotion + output dtype preservation + finite gradients
+        disk_np = _soft_ellipse((20, 20), (10.0, 10.0), rx=5.0, ry=4.0, width=1.2)
+        pts_np = np.array([[0.1, 0.2], [3.2, -0.1], [3.8, 1.7], [0.4, 2.4]], dtype=np.float32)
+        for dt in (torch.float16, torch.bfloat16):
+            v_low = torch.tensor(pts_np, dtype=dt, requires_grad=True)
+            out_p = imt2d_torch.imt_polygon_torch(v_low, max_s=4)
+            assert all(t.dtype == dt and torch.all(torch.isfinite(t)) for t in out_p.values())
+            (out_p["w102_beta"] + out_p["w020_beta"] + out_p["isoper"]).backward()
+            assert torch.all(torch.isfinite(v_low.grad))
+
+            f_low = torch.tensor(disk_np, dtype=dt, requires_grad=True)
+            out_i = imt2d_torch.imt_image_torch(f_low, max_s=4, temperature=0.25)
+            assert all(t.dtype == dt and torch.all(torch.isfinite(t)) for t in out_i.values())
+            (out_i["w102_beta"] + out_i["w020_beta"] + out_i["isoper"]).backward()
+            assert torch.all(torch.isfinite(f_low.grad))
+
+        # 3) Polygon translation invariance at (1e8, 1e8) & scale invariance of w020_beta at 1e-4 / 1e4
+        pts_rect = np.array([[0.0, 0.0], [4.0, 0.0], [4.0, 1.5], [0.0, 1.5]], dtype=np.float64)
+        base_out = imt2d_torch.imt_polygon_torch(torch.tensor(pts_rect, dtype=torch.float64), max_s=4)
+        v_shift = torch.tensor(pts_rect + 1e8, dtype=torch.float64, requires_grad=True)
+        sh_out = imt2d_torch.imt_polygon_torch(v_shift, max_s=4)
+        assert float(sh_out["area"].detach()) == pytest.approx(float(base_out["area"]), rel=1e-7)
+        assert float(sh_out["w020_beta"].detach()) == pytest.approx(float(base_out["w020_beta"]), abs=1e-7)
+        (sh_out["area"] + sh_out["w020_beta"]).backward()
+        assert torch.all(torch.isfinite(v_shift.grad))
+        assert float(v_shift.grad.abs().sum()) > 0.0
+
+        for sc in (1e-4, 1e4):
+            sc_out = imt2d_torch.imt_polygon_torch(torch.tensor(pts_rect * sc, dtype=torch.float64), max_s=4)
+            assert float(sc_out["w020_beta"]) == pytest.approx(float(base_out["w020_beta"]), rel=1e-10)
+
+        # 4) Empty zero field and constant non-zero field (2D/3D/4D): zero perimeter/q/w102_beta/isoper, finite grads
+        for shape in ((12, 12), (2, 12, 12), (2, 1, 12, 12)):
+            for init_val, temp in ((0.0, None), (0.2, 0.25)):
+                fld_c = torch.full(shape, init_val, dtype=torch.float64, requires_grad=True)
+                res_c = imt2d_torch.imt_image_torch(fld_c, temperature=temp, max_s=4)
+                assert torch.allclose(res_c["perimeter"].detach(), torch.zeros_like(res_c["perimeter"]))
+                assert torch.allclose(res_c["q"].detach(), torch.zeros_like(res_c["q"]))
+                assert torch.allclose(res_c["w102_beta"].detach(), torch.zeros_like(res_c["w102_beta"]))
+                assert torch.allclose(res_c["isoper"].detach(), torch.zeros_like(res_c["isoper"]))
+                loss_c = (
+                    res_c["area"].sum()
+                    + res_c["perimeter"].sum()
+                    + res_c["isoper"].sum()
+                    + res_c["w102_beta"].sum()
+                    + res_c["w020_beta"].sum()
+                    + res_c["q"].sum()
+                )
+                loss_c.backward()
+                assert torch.all(torch.isfinite(fld_c.grad))
+
+        # 5) imt_shape_loss_torch edge cases and target autograd flow
+        ell_np = _soft_ellipse((16, 16), (8.0, 8.0), rx=5.0, ry=2.5, width=1.2)
+        p_loss1 = torch.tensor(disk_np[:16, :16], dtype=torch.float64, requires_grad=True)
+        loss_s1 = imt2d_torch.imt_shape_loss_torch(
+            p_loss1, torch.tensor(ell_np, dtype=torch.float64), max_s=1, temperature=0.25
+        )
+        assert torch.isfinite(loss_s1)
+        loss_s1.backward()
+        assert torch.all(torch.isfinite(p_loss1.grad))
+
+        with pytest.raises(ValueError, match="batch shape"):
+            imt2d_torch.imt_shape_loss_torch(
+                torch.zeros((2, 1, 16, 16)), torch.zeros((2, 16, 16)), temperature=None
+            )
+        with pytest.raises(ValueError, match="non-negative"):
+            imt2d_torch.imt_shape_loss_torch(
+                torch.zeros((16, 16)), torch.zeros((16, 16)), weights={"isoper": -0.5}, temperature=None
+            )
+
+        t_high = imt2d_torch.imt_image_torch(torch.tensor(ell_np, dtype=torch.float64), max_s=10, temperature=0.25)
+        l_oversize = imt2d_torch.imt_shape_loss_torch(
+            torch.tensor(disk_np[:16, :16], dtype=torch.float64),
+            {"q": t_high["q"]},
+            max_s=4,
+            temperature=0.25,
+        )
+        l_scalar_q = imt2d_torch.imt_shape_loss_torch(
+            torch.tensor(disk_np[:16, :16], dtype=torch.float64),
+            {"q": 0.0},
+            max_s=4,
+            temperature=0.25,
+        )
+        assert torch.isfinite(l_oversize) and torch.isfinite(l_scalar_q)
+
+        t_req = torch.tensor(ell_np, dtype=torch.float64, requires_grad=True)
+        l_tgt_grad = imt2d_torch.imt_shape_loss_torch(
+            torch.tensor(disk_np[:16, :16], dtype=torch.float64),
+            t_req,
+            max_s=4,
+            temperature=0.25,
+        )
+        l_tgt_grad.backward()
+        assert torch.all(torch.isfinite(t_req.grad))
+        assert float(t_req.grad.abs().sum()) > 0.0
+
