@@ -615,7 +615,7 @@ def _build_gradient_label_columns(
     """Build deterministic columnar dictionary for imt_gradient_label_image."""
     tags = _scale_tags(sigmas_arr)
     cols = {
-        "label": np.ascontiguousarray(unique_labels, dtype=np.int64),
+        "label": np.ascontiguousarray(unique_labels),
         "area": np.ascontiguousarray(area_arr, dtype=np.float64),
         "n_pixels": np.ascontiguousarray(n_pixels_arr, dtype=np.int64),
     }
@@ -764,9 +764,6 @@ def imt_gradient_label_image(
     if min_all == 0 and max_all == 0:
         return _empty_result()
 
-    if lbl.dtype == np.uint64 and max_all > int(np.iinfo(np.int64).max):
-        raise ValueError("uint64 labels exceeding int64 maximum are not supported")
-
     if min_all >= 0 and max_all <= max(flat_lbl.size, 65536):
         counts_all = np.bincount(flat_lbl, minlength=max_all + 1)
         unique_labels = (np.flatnonzero(counts_all[1:]) + 1).astype(np.int64)
@@ -779,7 +776,12 @@ def imt_gradient_label_image(
         nz_idx = np.flatnonzero(flat_lbl)
         nz_vals = flat_lbl[nz_idx]
         unique_raw = np.unique(nz_vals)
-        unique_labels = unique_raw.astype(np.int64)
+        label_dtype = (
+            np.uint64
+            if unique_raw.dtype == np.uint64 and int(unique_raw[-1]) >= (1 << 63)
+            else np.int64
+        )
+        unique_labels = unique_raw.astype(label_dtype, copy=False)
         n_lab = int(unique_labels.size)
         nz_inv = np.searchsorted(unique_raw, nz_vals)
         n_pixels_arr = np.bincount(nz_inv, minlength=n_lab).astype(np.int64)

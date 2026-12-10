@@ -653,6 +653,27 @@ class TestMultiLabelConsistencyAndFormats:
         lbl_u64 = np.where(lbl_pos > 0, lbl_pos.astype(np.uint64) + np.uint64(2 ** 55), np.uint64(0))
         d_u64 = imt_gradient_label_image(img, lbl_u64, return_format="dict")
         assert sorted(d_u64.keys()) == [int(2 ** 55 + k) for k in sorted(d_pos.keys())]
+        arr_u64_low = imt_gradient_label_image(img, lbl_u64, return_format="arrays")
+        assert arr_u64_low["label"].dtype == np.int64
+
+        big1 = np.uint64((1 << 63) + 5)
+        big2 = np.uint64((1 << 55) + 1)
+        lbl_hi64 = np.zeros(img.shape, dtype=np.uint64)
+        lbl_hi64[lbl_pos == 1] = np.uint64(1)
+        lbl_hi64[lbl_pos == 2] = big1
+        lbl_hi64[lbl_pos == 3] = big2
+        arr_hi = imt_gradient_label_image(img, lbl_hi64, return_format="arrays")
+        tab_hi = imt_gradient_label_image(img, lbl_hi64, return_format="table")
+        dic_hi = imt_gradient_label_image(img, lbl_hi64, return_format="dict")
+        assert arr_hi["label"].dtype == np.uint64
+        assert tab_hi["label"].dtype == np.uint64
+        assert arr_hi["label"].tolist() == [1, int(big2), int(big1)]
+        assert list(dic_hi.keys()) == [1, int(big2), int(big1)]
+        for lab_u64 in (np.uint64(1), big2, big1):
+            ref = imt_gradient_multiscale(img, mask=(lbl_hi64 == lab_u64))
+            assert np.allclose(dic_hi[int(lab_u64)]["psi_0"], ref["psi_0"], rtol=1e-13)
+            for s in (2, 3, 4):
+                assert np.allclose(dic_hi[int(lab_u64)]["psi"][s], ref["psi"][s], rtol=1e-13)
 
         d_f = imt_gradient_label_image(
             np.asfortranarray(img), np.asfortranarray(lbl_pos), return_format="dict"
@@ -883,10 +904,5 @@ class TestEdgeCasesAndValidation:
             imt_gradient_label_image(img, np.full((8, 8), np.nan))
         with pytest.raises(ValueError):
             imt_gradient_label_image(img, np.ones((8, 8), dtype=np.complex128))
-        bad_u64 = np.zeros((8, 8), dtype=np.uint64)
-        bad_u64[2:4, 2:4] = np.uint64(1)
-        bad_u64[4:6, 4:6] = np.uint64(2 ** 63 + 5)
-        with pytest.raises(ValueError):
-            imt_gradient_label_image(img, bad_u64)
         with pytest.raises(ValueError):
             imt_gradient_label_image(img, lbl, return_format="invalid")
