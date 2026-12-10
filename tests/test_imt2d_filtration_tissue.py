@@ -201,6 +201,94 @@ class TestImtSdfFiltration:
         assert res_prob["inradius_ratio"][0] == pytest.approx(1.0, abs=0.05)
         assert abs(res_prob["steiner_area_auc"][0]) < 0.02
 
+    def test_anisotropic_directional_sdf_and_label_image(self):
+        # Physical 40x40 square sampled on anisotropic grid: sy=4.0 (rows), sx=1.0 (cols)
+        # Rows spanned: 10 pixels * 4.0 = 40.0; cols spanned: 40 pixels * 1.0 = 40.0
+        lbl = np.zeros((32, 80), dtype=np.int32)
+        lbl[11:21, 20:60] = 1
+        res_filt = imt_sdf_filtration(
+            lbl, spacing=(4.0, 1.0), smooth_sigma=0.0, summarize=True, return_format="arrays"
+        )
+        assert res_filt["area"][0] == pytest.approx(1600.0, rel=0.005)
+        assert res_filt["w102_beta"][0] == pytest.approx(1.0, abs=0.03)
+
+        res_lbl = pk.imt_label_image(lbl, spacing=(4.0, 1.0), smooth="sdf", smooth_sigma=0.0)
+        assert res_lbl[1]["area"] == pytest.approx(1600.0, rel=0.005)
+        assert res_lbl[1]["w102_beta"] == pytest.approx(1.0, abs=0.03)
+
+        # Compare anisotropic (sy=4, sx=1) against isotropic (sy=1, sx=1) at larger physical scale
+        # (use 20x80 pixels at (4,1) vs 80x80 at (1,1) for identical physical 80x80 square)
+        lbl_iso = np.zeros((100, 100), dtype=np.int32)
+        lbl_iso[10:90, 10:90] = 1
+        res_iso = imt_sdf_filtration(lbl_iso, spacing=(1.0, 1.0), smooth_sigma=0.0)
+        lbl_aniso = np.zeros((32, 100), dtype=np.int32)
+        lbl_aniso[6:26, 10:90] = 1
+        res_aniso = imt_sdf_filtration(lbl_aniso, spacing=(4.0, 1.0), smooth_sigma=0.0)
+        assert res_aniso["area"][0] == pytest.approx(res_iso["area"][0], rel=0.005)
+        assert res_aniso["w102_beta"][0] == pytest.approx(1.0, abs=0.015)
+
+        # Single-pixel survival under smoothing + anisotropic/low-gradient probability plateau
+        from pykarambola.imt2d_filtration import _binary_mask_to_sdf_xy, _probability_to_sdf_xy
+
+        one_px = np.zeros((11, 11), dtype=bool)
+        one_px[5, 5] = True
+        sdf_1px = _binary_mask_to_sdf_xy(one_px, dx=1.0, dy=4.0, smooth_sigma=0.7)
+        assert float(np.max(sdf_1px)) > 0.0
+        assert sdf_1px[5, 5] > 0.0
+        assert np.all(sdf_1px[~one_px] < 0.0)
+
+        prob_plat = np.zeros((24, 24), dtype=np.float64)
+        prob_plat[6:18, 6:18] = 0.501  # nearly flat plateau -> gmag tiny
+        sdf_plat = _probability_to_sdf_xy(prob_plat, dx=1.0, dy=4.0, smooth_sigma=0.0, pad_x=4, pad_y=4)
+        # Interior pixels remain positive and monotonically increasing toward center
+        assert sdf_plat[12, 16] > sdf_plat[10, 10] > 0.0
+
+    def test_input_type_modes_erosion_auc_nan_and_uint64_labels(self):
+        yy, xx = np.ogrid[:64, :64]
+        r = np.hypot(yy - 32.0, xx - 32.0)
+        sdf_true = 16.0 - r
+        prob_true = 1.0 / (1.0 + np.exp(-sdf_true))
+
+        r_logit = imt_sdf_filtration(sdf_true, input_type="logit", radii=(0.0,), normalize=None)
+        r_prob = imt_sdf_filtration(prob_true, input_type="probability", radii=(0.0,), normalize=None)
+        assert r_logit["area"][0] == pytest.approx(r_prob["area"][0], rel=1e-12)
+
+        # SDF strictly inside [0, 1]: with input_type="sdf", contours at radius=0.25 follow field directly
+        field_01 = np.clip(0.5 - r / 40.0, 0.0, 1.0)
+        # Contour field_01 == 0.25 -> r = 10 -> area ~= pi * 100
+        r_sdf01 = imt_sdf_filtration(field_01, input_type="sdf", radii=(0.25, 0.3), normalize=None, summarize=False)
+        assert r_sdf01["area"][0, 0] == pytest.approx(np.pi * 100.0, rel=0.04)
+
+        with pytest.raises(ValueError, match="input_type='probability'"):
+            imt_sdf_filtration(sdf_true, input_type="probability")
+        with pytest.raises(ValueError, match="input_type"):
+            imt_sdf_filtration(prob_true, input_type="invalid")
+
+        # Binary float with input_type='mask' works; non-binary raises
+        bin_f = (r <= 14.0).astype(np.float64)
+        r_m = imt_sdf_filtration(bin_f, input_type="mask")
+        assert r_m["area"][0] == pytest.approx(np.pi * 14.0 ** 2, rel=0.03)
+        with pytest.raises(ValueError, match="input_type='mask'"):
+            imt_sdf_filtration(prob_true, input_type="mask")
+
+        # Dilation-only radii must give NaN erosion_area_auc (never 0.5)
+        r_dil = imt_sdf_filtration(bin_f > 0.5, radii=(-4.0, -2.0, 0.0), normalize=None, summarize=True)
+        assert np.isnan(r_dil["erosion_area_auc"][0])
+
+        # High-bit uint64 label IDs preserved cleanly
+        high_id = np.uint64((1 << 63) + 42)
+        lbl_u64 = np.zeros((48, 48), dtype=np.uint64)
+        lbl_u64[10:34, 10:34] = high_id
+        for summarize_flag in (True, False):
+            a_u64 = imt_sdf_filtration(lbl_u64, summarize=summarize_flag, return_format="arrays")
+            t_u64 = imt_sdf_filtration(lbl_u64, summarize=summarize_flag, return_format="table")
+            d_u64 = imt_sdf_filtration(lbl_u64, summarize=summarize_flag, return_format="dict")
+            assert a_u64["label"].dtype == np.uint64
+            assert int(a_u64["label"][0]) == int(high_id)
+            assert t_u64["label"].dtype == np.uint64
+            assert int(t_u64["label"][0]) == int(high_id)
+            assert int(high_id) in d_u64
+
 
 class TestImtQuantileFiltration:
     def test_gaussian_blob_with_and_without_mask(self):
@@ -215,6 +303,47 @@ class TestImtQuantileFiltration:
         assert res["area_auc"] > 0.0
         assert np.isfinite(res["euler_total_variation"])
         assert res["quantiles"].shape == (9,)
+
+    def test_negative_positive_huge_offset_and_topology_summary(self):
+        import warnings
+
+        yy, xx = np.ogrid[:64, :64]
+        blob = np.exp(-((yy - 32.0) ** 2 + (xx - 32.0) ** 2) / (2.0 * 9.0 ** 2))
+        roi_mask = (yy - 32.0) ** 2 + (xx - 32.0) ** 2 <= 18.0 ** 2
+
+        # Intensity shift invariance: neg_img = -10 + 9*blob matches pos_shift = 100 + 9*blob under boundary='auto'
+        neg_img = -10.0 + 9.0 * blob
+        pos_shift = 100.0 + 9.0 * blob
+        res_neg = imt_quantile_filtration(neg_img, analyze="white", summarize=True)
+        res_pshift = imt_quantile_filtration(pos_shift, analyze="white", summarize=True)
+        assert np.allclose(res_neg["area"], res_pshift["area"], rtol=1e-10)
+        assert np.allclose(res_neg["perimeter"], res_pshift["perimeter"], rtol=1e-10)
+
+        # Positive intensities with analyze='black' and default boundary='auto'
+        pos_img = 10.0 - 9.0 * blob
+        res_pos = imt_quantile_filtration(pos_img, analyze="black", summarize=True)
+        assert np.allclose(res_pos["area"], res_neg["area"][::-1], rtol=1e-10)
+
+        # Huge offset 1e16 + 1e4*blob with mask (ULP at 1e16 is 2.0, so 1e4 signal survives)
+        huge_img = 1e16 + 1e4 * blob
+        res_ref = imt_quantile_filtration(blob, mask=roi_mask, quantiles=(0.3, 0.6))
+        res_huge = imt_quantile_filtration(huge_img, mask=roi_mask, quantiles=(0.3, 0.6))
+        assert np.all(res_huge["area"] < np.sum(roi_mask))
+        assert np.allclose(res_huge["area"], res_ref["area"], rtol=1e-2)
+
+        const_huge = np.full((32, 32), 1e16, dtype=np.float64)
+        small_mask = np.zeros((32, 32), dtype=bool)
+        small_mask[8:24, 8:24] = True
+        res_const = imt_quantile_filtration(const_huge, mask=small_mask, quantiles=(0.5,))
+        assert res_const["area"][0] < 260.0
+
+        # compute='topology' with summarize=True must not raise KeyError or empty-slice warnings
+        with warnings.catch_warnings(record=True) as w_rec:
+            warnings.simplefilter("always")
+            res_topo = imt_quantile_filtration(blob, compute="topology", summarize=True)
+        assert "euler_total_variation" in res_topo
+        assert "area_auc" not in res_topo
+        assert not [w for w in w_rec if issubclass(w.category, RuntimeWarning)]
 
 
 class TestOrientationalOrderField:
@@ -332,6 +461,185 @@ class TestVoronoiLaguerreAndGNN:
             rs = _rot2d(float(s) * theta)
             expected_irrep = g0["node_irreps"][:, idx, :] @ rs.T
             assert np.allclose(g1["node_irreps"][:, idx, :], expected_irrep, atol=1e-10, equal_nan=True)
+
+    @pytest.mark.parametrize("shift", [(1e8, 1e8), (100000000.91, 100000000.37)])
+    def test_large_translation_invariance_tissue(self, shift):
+        sh = np.asarray(shift, dtype=np.float64)
+        gx, gy = np.meshgrid(np.linspace(0.0, 4.0, 5), np.linspace(0.0, 4.0, 5))
+        pts = np.column_stack([gx.ravel(), gy.ravel()])
+        # Perturb interior seed to avoid cocircular ties
+        pts[12] += np.array([0.13, -0.07])
+        w = 0.08 * np.sin(pts[:, 0] + 0.5 * pts[:, 1])
+        roi = np.array([[-0.5, -0.5], [4.5, -0.5], [4.5, 4.5], [-0.5, 4.5]])
+
+        # clip_polygon_convex
+        sq = np.array([[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]])
+        clp = np.array([[0.5, -0.5], [2.5, -0.5], [2.5, 1.5], [0.5, 1.5]])
+        inter0 = clip_polygon_convex(sq, clp)
+        inter1 = clip_polygon_convex(sq + sh, clp + sh)
+        assert pk.imt_polygon(inter1)["area"] == pytest.approx(pk.imt_polygon(inter0)["area"], rel=1e-11)
+
+        # Open unweighted, open weighted, ROI-clipped (note: float64 at 1e8 quantizes ~1.5e-8)
+        r_ou0 = imt_pointpattern(pts)
+        r_ou1 = imt_pointpattern(pts + sh)
+        fin = np.isfinite(r_ou0["area"])
+        assert np.allclose(r_ou1["area"][fin], r_ou0["area"][fin], rtol=1e-7)
+        assert np.allclose(r_ou1["isoper"][fin], r_ou0["isoper"][fin], atol=1e-7)
+
+        r_ow0 = imt_pointpattern(pts, weights=w)
+        r_ow1 = imt_pointpattern(pts + sh, weights=w)
+        fin_w = np.isfinite(r_ow0["area"])
+        assert np.allclose(r_ow1["area"][fin_w], r_ow0["area"][fin_w], rtol=1e-7)
+
+        r_roi0 = imt_pointpattern(pts, roi=roi, weights=w)
+        r_roi1 = imt_pointpattern(pts + sh, roi=roi + sh, weights=w)
+        assert np.allclose(r_roi1["area"], r_roi0["area"], rtol=1e-7)
+        assert np.sum(r_roi1["area"]) == pytest.approx(25.0, rel=1e-10)
+
+    def test_duplicate_and_dominated_seeds_all_modes(self):
+        base = np.array([
+            [1.0, 1.0],
+            [4.0, 1.0],
+            [4.0, 4.0],
+            [1.0, 4.0],
+            [2.5, 2.5],
+            [2.5, 2.5],  # exact duplicate of center seed 4
+            [1.8, 2.0],
+            [1.8, 2.0],  # duplicate with strictly lower weight in weighted modes
+        ], dtype=np.float64)
+        w_equal = np.zeros(len(base), dtype=np.float64)
+        w_mixed = np.array([0.0, 0.0, 0.0, 0.0, 0.2, 0.2, 0.5, -3.0], dtype=np.float64)
+        roi = np.array([[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0]])
+
+        # Open unweighted
+        res_open = imt_pointpattern(base)
+        assert res_open["area"][4] > 0.0
+        assert res_open["area"][5] == 0.0
+
+        # Open weighted (equal & dominated duplicate)
+        t_ow = voronoi_laguerre_cells(base, weights=w_mixed)
+        assert t_ow["bounded"][4] and len(t_ow["cells"][4]) >= 3
+        assert t_ow["bounded"][5] and len(t_ow["cells"][5]) == 0
+        assert t_ow["bounded"][7] and len(t_ow["cells"][7]) == 0
+
+        # ROI
+        for w in (w_equal, w_mixed):
+            res_roi = imt_pointpattern(base, roi=roi, weights=w)
+            assert np.sum(res_roi["area"]) == pytest.approx(25.0, rel=1e-11)
+            assert res_roi["area"][4] > 0.0 and res_roi["area"][5] == 0.0
+
+        # Periodic box
+        for w in (w_equal, w_mixed):
+            res_box = imt_pointpattern(base, box=(5.0, 5.0), weights=w)
+            assert np.sum(res_box["area"]) == pytest.approx(25.0, rel=1e-11)
+            assert res_box["area"][4] > 0.0 and res_box["area"][5] == 0.0
+
+    @pytest.mark.parametrize("scale", [1e-12, 1e-6, 1e4])
+    def test_extreme_scales_tissue(self, scale):
+        rng = np.random.default_rng(11)
+        pts = np.array([
+            [1.0, 1.0],
+            [4.0, 1.0],
+            [4.0, 4.0],
+            [1.0, 4.0],
+            [2.4, 2.6],
+            [2.1, 3.1],
+        ], dtype=np.float64)
+        roi = np.array([[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0]])
+        w = np.array([0.1, -0.1, 0.2, 0.0, 0.15, -0.05], dtype=np.float64)
+
+        r_roi0 = imt_pointpattern(pts, roi=roi, weights=w)
+        r_roi1 = imt_pointpattern(pts * scale, roi=roi * scale, weights=w * (scale ** 2))
+        assert np.allclose(r_roi1["area"], r_roi0["area"] * (scale ** 2), rtol=1e-10)
+        assert np.allclose(r_roi1["perimeter"], r_roi0["perimeter"] * scale, rtol=1e-10)
+        assert np.allclose(r_roi1["w102_beta"], r_roi0["w102_beta"], atol=1e-10)
+
+        r_box0 = imt_pointpattern(pts, box=(5.0, 5.0), weights=w)
+        r_box1 = imt_pointpattern(pts * scale, box=(5.0 * scale, 5.0 * scale), weights=w * (scale ** 2))
+        assert np.allclose(r_box1["area"], r_box0["area"] * (scale ** 2), rtol=1e-10)
+        assert np.allclose(r_box1["isoper"], r_box0["isoper"], atol=1e-10)
+
+        # clip_polygon_convex at extreme scale
+        sq = np.array([[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]) * scale
+        clp = np.array([[1.0, 0.0], [3.0, 0.0], [3.0, 1.5], [1.0, 1.5]]) * scale
+        assert pk.imt_polygon(clip_polygon_convex(sq, clp))["area"] == pytest.approx(1.5 * (scale ** 2), rel=1e-10)
+
+        # Open unweighted & open weighted at extreme scales (use grid for bounded interior)
+        gx, gy = np.meshgrid(np.linspace(0.0, 3.0, 4), np.linspace(0.0, 3.0, 4))
+        grid = np.column_stack([gx.ravel(), gy.ravel()]) + rng.uniform(-0.05, 0.05, size=(16, 2))
+        gw = 0.05 * np.cos(grid[:, 0])
+        o0 = imt_pointpattern(grid, weights=gw)
+        o1 = imt_pointpattern(grid * scale, weights=gw * (scale ** 2))
+        fin = np.isfinite(o0["area"])
+        assert np.any(fin)
+        assert np.allclose(o1["area"][fin], o0["area"][fin] * (scale ** 2), rtol=1e-9)
+
+    def test_box_plus_roi_rejected_and_narrow_periodic_self_neighbors(self):
+        pts = np.array([[0.5, 0.5], [1.5, 1.5], [2.5, 2.5]])
+        roi = np.array([[0.0, 0.0], [3.0, 0.0], [3.0, 3.0], [0.0, 3.0]])
+        with pytest.raises(ValueError, match="box and roi cannot both be specified"):
+            voronoi_laguerre_cells(pts, box=(3.0, 3.0), roi=roi)
+        with pytest.raises(ValueError, match="box and roi cannot both be specified"):
+            imt_pointpattern(pts, box=(3.0, 3.0), roi=roi)
+
+        # Narrow periodic strip with 20 seeds stacked in y: each cell touches itself across x=0 / x=Lx
+        n_strip = 20
+        lx, ly = 2.0, 40.0
+        pts_strip = np.column_stack([np.full(n_strip, 1.0), np.linspace(1.0, 39.0, n_strip)])
+        tess = voronoi_laguerre_cells(pts_strip, box=(lx, ly))
+        for i in range(n_strip):
+            assert np.count_nonzero(tess["neighbors"][i] == i) == 2
+
+    def test_roi_external_coincident_wall_and_collinear_swallowed_seed(self):
+        # External seed across ROI wall whose bisector touches/is outside ROI
+        roi = np.array([[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]])
+        pts_ext = np.array([[2.0, 2.0], [6.0, 2.0], [-2.0, 2.0]], dtype=np.float64)
+        tess_ext = voronoi_laguerre_cells(pts_ext, roi=roi)
+        assert pk.imt_polygon(tess_ext["cells"][0])["area"] == pytest.approx(16.0, rel=1e-12)
+        assert tess_ext["neighbors"][0].tolist() == []
+        assert len(tess_ext["cells"][1]) == 0
+        assert len(tess_ext["cells"][2]) == 0
+
+        # Collinear seeds where seed 1 is swallowed by negative weight
+        pts_col = np.array([[0.0, 5.0], [2.0, 5.0], [4.0, 5.0]], dtype=np.float64)
+        roi_col = np.array([[-2.0, 0.0], [6.0, 0.0], [6.0, 10.0], [-2.0, 10.0]])
+        w_col = np.array([0.0, -10.0, 0.0], dtype=np.float64)
+        tess_col = voronoi_laguerre_cells(pts_col, roi=roi_col, weights=w_col)
+        assert len(tess_col["cells"][1]) == 0
+        assert tess_col["neighbors"][0].tolist() == [2]
+        assert tess_col["neighbors"][2].tolist() == [0]
+        assert 1 not in tess_col["neighbors"][0]
+        assert 1 not in tess_col["neighbors"][2]
+
+    def test_order_params_and_gnn_compute_presets_and_open_symmetry(self):
+        rng = np.random.default_rng(19)
+        gx, gy = np.meshgrid(np.linspace(0.5, 5.5, 6), np.linspace(0.5, 5.5, 6))
+        pts = np.column_stack([gx.ravel(), gy.ravel()]) + rng.uniform(-0.1, 0.1, size=(36, 2))
+
+        for preset in ("topology", "moments"):
+            top = tissue_order_parameters(pts, box=(6.0, 6.0), orders=(2, 6), max_s=6, compute=preset)
+            assert "mean_isoper" in top
+            assert "mean_q_bond_6" in top
+            assert "isoper" not in top
+            gnn = tissue_gnn_features(pts, box=(6.0, 6.0), orders=(2, 6), max_s=6, compute=preset)
+            assert "isoper" not in gnn["cell_features"]
+            if preset == "topology":
+                assert "euler" in top and "euler" in gnn["cell_features"]
+            else:
+                assert "w020" in top and "w020" in gnn["cell_features"]
+
+        # Open domain: all edge endpoints finite, edges sorted & bidirectional
+        gnn_open = tissue_gnn_features(pts, max_s=4, orders=(2, 4))
+        ei = gnn_open["edge_index"]
+        assert ei.shape[1] > 0
+        pairs = list(zip(ei[0].tolist(), ei[1].tolist()))
+        assert pairs == sorted(pairs)
+        pair_set = set(pairs)
+        assert all((v, u) in pair_set for u, v in pairs)
+        endpoints = np.unique(ei)
+        assert np.all(np.isfinite(gnn_open["node_scalars"][endpoints]))
+        assert np.all(np.isfinite(gnn_open["node_irreps"][endpoints]))
+
 
 
 class TestCrossCompartmentInvariants:

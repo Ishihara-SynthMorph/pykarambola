@@ -6,9 +6,11 @@ Built purely on NumPy/SciPy and :mod:`pykarambola.imt2d`.
 
 import numpy as np
 from scipy.ndimage import gaussian_filter as _ndimage_gaussian_filter
-from scipy.spatial import ConvexHull, Delaunay, QhullError, Voronoi
+from scipy.spatial import ConvexHull, Delaunay, QhullError, Voronoi, cKDTree
 
 from .imt2d import (
+    _IMT_KEYS,
+    _dedup_seed_indices,
     _flat_columns_to_table,
     _output_schema_for_wanted,
     _parse_compute_2d,
@@ -164,71 +166,103 @@ def orientational_order_field(
 
 
 def _signed_area_2d(poly):
-    """Signed area of a 2D polygon (positive if CCW)."""
+    """Signed area of a 2D polygon (positive if CCW), shifted for float64 stability."""
     if len(poly) < 3:
         return 0.0
-    x = poly[:, 0]
-    y = poly[:, 1]
+    v = poly - poly[0]
+    x = v[:, 0]
+    y = v[:, 1]
     return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+
+def _dedup_clean_poly_with_owners(poly, owners, tol_rel=1e-12):
+    """Deduplicate consecutive nearly-identical vertices while preserving outgoing edge owners."""
+    if poly is None or len(poly) < 3:
+        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64)
+    arr = np.asarray(poly, dtype=np.float64)
+    own = np.asarray(owners, dtype=np.int64)
+    scale = float(np.max(np.hypot(arr[:, 0] - arr[:, 0].mean(), arr[:, 1] - arr[:, 1].mean())))
+    if scale <= 0.0:
+        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64)
+    diffs = np.roll(arr, -1, axis=0) - arr
+    keep = np.hypot(diffs[:, 0], diffs[:, 1]) > tol_rel * scale
+    if np.count_nonzero(keep) < 3:
+        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64)
+    arr = arr[keep]
+    own = own[keep]
+    sa = _signed_area_2d(arr)
+    if abs(sa) <= 1e-14 * (scale ** 2):
+        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64)
+    if sa < 0.0:
+        arr = arr[::-1].copy()
+        own = np.roll(own, 1)[::-1].copy()
+    return arr, own
 
 
 def _dedup_clean_poly(poly, tol_rel=1e-12):
     """Deduplicate consecutive nearly-identical vertices and verify positive area."""
     if poly is None or len(poly) < 3:
         return np.empty((0, 2), dtype=np.float64)
-    arr = np.asarray(poly, dtype=np.float64)
-    scale = float(np.max(np.hypot(arr[:, 0] - arr[:, 0].mean(), arr[:, 1] - arr[:, 1].mean())))
-    if scale <= 0.0:
-        return np.empty((0, 2), dtype=np.float64)
-    diffs = np.roll(arr, -1, axis=0) - arr
-    keep = np.hypot(diffs[:, 0], diffs[:, 1]) > tol_rel * scale
-    if np.count_nonzero(keep) < 3:
-        return np.empty((0, 2), dtype=np.float64)
-    arr = arr[keep]
-    sa = _signed_area_2d(arr)
-    if abs(sa) <= 1e-14 * (scale ** 2):
-        return np.empty((0, 2), dtype=np.float64)
-    if sa < 0.0:
-        arr = arr[::-1].copy()
+    dummy = np.empty(len(poly), dtype=np.int64)
+    arr, _ = _dedup_clean_poly_with_owners(poly, dummy, tol_rel=tol_rel)
     return arr
 
 
-def _clip_poly_halfplane(poly, nx, ny, rhs, tol=1e-12):
-    """Sutherland-Hodgman clip of polygon against nx * x + ny * y <= rhs."""
+def _clip_poly_halfplane_with_owners(poly, owners, nx, ny, rhs, cand_id, tol):
+    """Sutherland-Hodgman clip against nx*x + ny*y <= rhs while tracking outgoing edge owners."""
     m = len(poly)
     if m < 3:
-        return np.empty((0, 2), dtype=np.float64)
+        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64)
     d = poly[:, 0] * nx + poly[:, 1] * ny - rhs
     max_d = float(np.max(d))
     min_d = float(np.min(d))
     if max_d <= tol:
-        return poly
+        return poly, owners
     if min_d > tol:
-        return np.empty((0, 2), dtype=np.float64)
+        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64)
 
-    out = []
+    out_v = []
+    out_o = []
     for k in range(m):
         a = poly[k]
         b = poly[(k + 1) % m]
+        own_k = int(owners[k])
         da = float(d[k])
         db = float(d[(k + 1) % m])
         in_a = da <= tol
         in_b = db <= tol
         if in_a and in_b:
-            out.append(b)
+            out_v.append(a)
+            out_o.append(own_k)
         elif in_a and not in_b:
             denom = da - db
             t = 0.0 if abs(denom) < 1e-30 else min(max(da / denom, 0.0), 1.0)
-            out.append(a + t * (b - a))
+            out_v.append(a)
+            out_o.append(own_k)
+            out_v.append(a + t * (b - a))
+            out_o.append(int(cand_id))
         elif not in_a and in_b:
             denom = da - db
             t = 0.0 if abs(denom) < 1e-30 else min(max(da / denom, 0.0), 1.0)
-            out.append(a + t * (b - a))
-            out.append(b)
+            out_v.append(a + t * (b - a))
+            out_o.append(own_k)
 
-    if len(out) < 3:
+    if len(out_v) < 3:
+        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64)
+    return _dedup_clean_poly_with_owners(
+        np.asarray(out_v, dtype=np.float64),
+        np.asarray(out_o, dtype=np.int64),
+        tol_rel=1e-12,
+    )
+
+
+def _clip_poly_halfplane(poly, nx, ny, rhs, tol=1e-12):
+    """Sutherland-Hodgman clip of polygon against nx * x + ny * y <= rhs."""
+    if len(poly) < 3:
         return np.empty((0, 2), dtype=np.float64)
-    return _dedup_clean_poly(np.asarray(out, dtype=np.float64), tol_rel=1e-12)
+    dummy = np.empty(len(poly), dtype=np.int64)
+    res, _ = _clip_poly_halfplane_with_owners(poly, dummy, nx, ny, rhs, -1, tol)
+    return res
 
 
 def _validate_convex_roi(roi):
@@ -279,12 +313,15 @@ def clip_polygon_convex(poly, clip_poly):
     if len(cur) < 3:
         return np.empty((0, 2), dtype=np.float64)
 
-    scale = float(np.max(np.hypot(clip_ccw[:, 0] - clip_ccw[:, 0].mean(), clip_ccw[:, 1] - clip_ccw[:, 1].mean())))
-    tol = 1e-12 * max(scale, 1.0)
-    k_len = len(clip_ccw)
+    origin = clip_ccw.mean(axis=0)
+    clip_c = clip_ccw - origin[None, :]
+    cur_c = cur - origin[None, :]
+    scale = float(np.max(np.hypot(clip_c[:, 0], clip_c[:, 1])))
+    tol = 1e-12 * scale
+    k_len = len(clip_c)
     for idx in range(k_len):
-        p0 = clip_ccw[idx]
-        p1 = clip_ccw[(idx + 1) % k_len]
+        p0 = clip_c[idx]
+        p1 = clip_c[(idx + 1) % k_len]
         ex = float(p1[0] - p0[0])
         ey = float(p1[1] - p0[1])
         elen = float(np.hypot(ex, ey))
@@ -293,10 +330,10 @@ def clip_polygon_convex(poly, clip_poly):
         nx = ey / elen
         ny = -ex / elen
         rhs = nx * float(p0[0]) + ny * float(p0[1])
-        cur = _clip_poly_halfplane(cur, nx, ny, rhs, tol=tol)
-        if len(cur) < 3:
+        cur_c = _clip_poly_halfplane(cur_c, nx, ny, rhs, tol=tol)
+        if len(cur_c) < 3:
             return np.empty((0, 2), dtype=np.float64)
-    return cur
+    return cur_c + origin[None, :]
 
 
 def _parse_box_2d(box):
@@ -322,28 +359,43 @@ def _parse_box_2d(box):
     return (lx, ly)
 
 
-def _clip_laguerre_cell_exact(seed_xy, w_i, init_poly_world, cand_pts, cand_w, cand_orig, scale_ref):
+def _clip_laguerre_cell_exact(seed_xy, w_i, self_idx, init_poly_world, cand_pts, cand_w, cand_orig, scale_ref):
     """Compute exact Laguerre/Voronoi cell of one seed inside a convex domain.
 
     Works in seed-centered coordinates ``u = x - seed_xy`` to avoid quadratic
-    coordinate cancellation, via iterative Sutherland-Hodgman half-plane clipping
-    driven by the smallest signed power-plane offsets and vectorized violation
-    checks. Also extracts exact shared edge neighbor IDs, shared edge lengths,
-    and displacement vectors.
+    coordinate cancellation, tracking exact half-plane edge owners directly
+    through Sutherland-Hodgman clipping.
     """
     poly_u = np.asarray(init_poly_world, dtype=np.float64) - seed_xy[None, :]
     if len(poly_u) < 3:
         return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
 
+    owners = np.full(len(poly_u), -1, dtype=np.int64)
     if cand_pts.shape[0] == 0:
-        return _dedup_clean_poly(init_poly_world), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
+        poly_u, _ = _dedup_clean_poly_with_owners(poly_u, owners, tol_rel=1e-12)
+        if len(poly_u) < 3:
+            return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
+        return poly_u + seed_xy[None, :], np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
 
     disp = cand_pts - seed_xy[None, :]  # (M, 2)
     dist2 = disp[:, 0] ** 2 + disp[:, 1] ** 2
     norm_d = np.sqrt(dist2)
-    valid_c = norm_d > 1e-14 * max(scale_ref, 1.0)
+
+    # Check coincident seeds before filtering zero-length displacements
+    coinc = norm_d <= 1e-14 * scale_ref
+    if np.any(coinc):
+        w_tol = 1e-12 * max(scale_ref ** 2, float(np.ptp(cand_w)), abs(float(w_i)), 1e-300)
+        dw_c = cand_w[coinc] - float(w_i)
+        orig_c = cand_orig[coinc]
+        if np.any(dw_c > w_tol) or np.any((np.abs(dw_c) <= w_tol) & (orig_c < self_idx)):
+            return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
+
+    valid_c = ~coinc
     if not np.any(valid_c):
-        return _dedup_clean_poly(init_poly_world), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
+        poly_u, _ = _dedup_clean_poly_with_owners(poly_u, owners, tol_rel=1e-12)
+        if len(poly_u) < 3:
+            return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
+        return poly_u + seed_xy[None, :], np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
 
     disp = disp[valid_c]
     dist2 = dist2[valid_c]
@@ -356,21 +408,24 @@ def _clip_laguerre_cell_exact(seed_xy, w_i, init_poly_world, cand_pts, cand_w, c
     n_cand = disp / norm_d[:, None]
     c_cand = (dist2 - dw) / (2.0 * norm_d)
 
-    order = np.argsort(c_cand)
+    order = np.lexsort((orig, -norm_d, c_cand))
     n_cand = n_cand[order]
     c_cand = c_cand[order]
+    norm_d = norm_d[order]
     disp = disp[order]
     orig = orig[order]
 
-    tol = 1e-12 * max(scale_ref, 1.0)
+    tol = 1e-12 * scale_ref
     used = np.zeros(n_cand.shape[0], dtype=bool)
-    clipped_idxs = []
 
     k0 = min(16, n_cand.shape[0])
     for idx in range(k0):
         used[idx] = True
-        clipped_idxs.append(idx)
-        poly_u = _clip_poly_halfplane(poly_u, float(n_cand[idx, 0]), float(n_cand[idx, 1]), float(c_cand[idx]), tol=tol)
+        poly_u, owners = _clip_poly_halfplane_with_owners(
+            poly_u, owners,
+            float(n_cand[idx, 0]), float(n_cand[idx, 1]), float(c_cand[idx]),
+            idx, tol=tol,
+        )
         if len(poly_u) < 3:
             return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
 
@@ -382,53 +437,60 @@ def _clip_laguerre_cell_exact(seed_xy, w_i, init_poly_world, cand_pts, cand_w, c
         worst = int(np.argmax(max_v))
         if max_v[worst] <= tol:
             break
-        # Clip top violators in ascending violation/offset batch
         viol_idxs = np.nonzero(max_v > tol)[0]
         for idx in viol_idxs[:8]:
             used[idx] = True
-            clipped_idxs.append(int(idx))
-            poly_u = _clip_poly_halfplane(poly_u, float(n_cand[idx, 0]), float(n_cand[idx, 1]), float(c_cand[idx]), tol=tol)
+            poly_u, owners = _clip_poly_halfplane_with_owners(
+                poly_u, owners,
+                float(n_cand[idx, 0]), float(n_cand[idx, 1]), float(c_cand[idx]),
+                int(idx), tol=tol,
+            )
             if len(poly_u) < 3:
                 return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
 
-    poly_world = _dedup_clean_poly(poly_u + seed_xy[None, :], tol_rel=1e-12)
-    if len(poly_world) < 3:
+    poly_u, owners = _dedup_clean_poly_with_owners(poly_u, owners, tol_rel=1e-12)
+    if len(poly_u) < 3:
         return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), np.empty((0, 2), dtype=np.float64)
 
-    poly_u = poly_world - seed_xy[None, :]
+    poly_world = poly_u + seed_xy[None, :]
     m_v = len(poly_u)
     poly_scale = float(np.max(np.hypot(poly_u[:, 0] - poly_u[:, 0].mean(), poly_u[:, 1] - poly_u[:, 1].mean())))
-    edge_tol = 1e-7 * max(poly_scale, scale_ref, 1.0)
+    edge_tie_tol = 1e-10 * max(scale_ref, poly_scale)
 
-    # Identify shared Voronoi/Laguerre neighbor for each non-ROI interior edge
-    c_arr = np.asarray(clipped_idxs, dtype=np.int64)
     nbr_ids = []
     nbr_lens = []
     nbr_vecs = []
-    if c_arr.size > 0:
-        res_v = np.abs(n_cand[c_arr] @ poly_u.T - c_cand[c_arr, None])  # (K_c, m_v)
-        # Normal dot check prevents matching perpendicular edges at short corners
-        nc_sub = n_cand[c_arr]
-        for e in range(m_v):
-            p0 = poly_u[e]
-            p1 = poly_u[(e + 1) % m_v]
-            dx_e = float(p1[0] - p0[0])
-            dy_e = float(p1[1] - p0[1])
-            elen = float(np.hypot(dx_e, dy_e))
-            if elen <= 1e-12 * max(poly_scale, 1.0):
-                continue
+    for e in range(m_v):
+        own_e = int(owners[e])
+        if own_e < 0:
+            continue
+        p0 = poly_u[e]
+        p1 = poly_u[(e + 1) % m_v]
+        dx_e = float(p1[0] - p0[0])
+        dy_e = float(p1[1] - p0[1])
+        elen = float(np.hypot(dx_e, dy_e))
+        if elen <= 1e-12 * poly_scale:
+            continue
+
+        # Resolve collinear tied power bisectors (larger norm_d strictly dominates)
+        near_c = np.abs(c_cand - c_cand[own_e]) <= edge_tie_tol
+        if np.count_nonzero(near_c) > 1:
             out_nx = dy_e / elen
             out_ny = -dx_e / elen
-            line_err = np.maximum(res_v[:, e], res_v[:, (e + 1) % m_v])
-            align = nc_sub[:, 0] * out_nx + nc_sub[:, 1] * out_ny
-            valid_line = (line_err <= edge_tol) & (align > 0.99)
-            if np.any(valid_line):
-                cand_match = np.nonzero(valid_line)[0]
-                best = cand_match[int(np.argmin(line_err[cand_match]))]
-                ci = int(c_arr[best])
-                nbr_ids.append(int(orig[ci]))
-                nbr_lens.append(elen)
-                nbr_vecs.append(disp[ci].copy())
+            sub_idxs = np.nonzero(near_c)[0]
+            align = n_cand[sub_idxs, 0] * out_nx + n_cand[sub_idxs, 1] * out_ny
+            err0 = np.abs(n_cand[sub_idxs] @ p0 - c_cand[sub_idxs])
+            err1 = np.abs(n_cand[sub_idxs] @ p1 - c_cand[sub_idxs])
+            tied = (align > 1.0 - 1e-9) & (err0 <= edge_tie_tol) & (err1 <= edge_tie_tol)
+            if np.any(tied):
+                t_idxs = sub_idxs[tied]
+                max_nd = float(np.max(norm_d[t_idxs]))
+                far_tied = t_idxs[norm_d[t_idxs] >= max_nd - 1e-12 * scale_ref]
+                own_e = int(far_tied[np.argmin(orig[far_tied])])
+
+        nbr_ids.append(int(orig[own_e]))
+        nbr_lens.append(elen)
+        nbr_vecs.append(disp[own_e].copy())
 
     vecs_arr = np.asarray(nbr_vecs, dtype=np.float64) if nbr_vecs else np.empty((0, 2), dtype=np.float64)
     return (
@@ -437,6 +499,52 @@ def _clip_laguerre_cell_exact(seed_xy, w_i, init_poly_world, cand_pts, cand_w, c
         np.asarray(nbr_lens, dtype=np.float64),
         vecs_arr,
     )
+
+
+def _dedup_weighted_seeds(pts, w, tol):
+    """Deduplicate coincident seeds in open weighted Laguerre diagrams, keeping max weight."""
+    n = pts.shape[0]
+    if n <= 1:
+        idx = np.arange(n, dtype=np.int64)
+        return idx, idx.copy()
+
+    if tol <= 0.0:
+        _, inv = np.unique(pts - pts[0], axis=0, return_inverse=True)
+        n_c = int(inv.max()) + 1
+        clusters = [[] for _ in range(n_c)]
+        for i, cid in enumerate(inv):
+            clusters[int(cid)].append(i)
+    else:
+        pairs = cKDTree(pts - pts[0]).query_pairs(r=tol)
+        if not pairs:
+            idx = np.arange(n, dtype=np.int64)
+            return idx, idx.copy()
+        parent = np.arange(n, dtype=np.int64)
+
+        def _find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for a, b in pairs:
+            ra, rb = _find(int(a)), _find(int(b))
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
+        roots = np.array([_find(i) for i in range(n)], dtype=np.int64)
+        _, inv = np.unique(roots, return_inverse=True)
+        clusters = [[] for _ in range(int(inv.max()) + 1)]
+        for i, cid in enumerate(inv):
+            clusters[int(cid)].append(i)
+
+    rep_of = np.empty(n, dtype=np.int64)
+    uniq = []
+    for cl in clusters:
+        best = max(cl, key=lambda idx: (float(w[idx]), -idx))
+        uniq.append(best)
+        for idx in cl:
+            rep_of[idx] = best
+    return np.sort(np.asarray(uniq, dtype=np.int64)), rep_of
 
 
 def _laguerre_open_lower_hull(pts, w):
@@ -448,15 +556,46 @@ def _laguerre_open_lower_hull(pts, w):
     shared_lengths = [np.empty(0, dtype=np.float64) for _ in range(n)]
     edge_vectors = [np.empty((0, 2), dtype=np.float64) for _ in range(n)]
 
-    if n < 3 or np.linalg.matrix_rank(pts - pts[0]) < 2:
+    if n < 3:
+        if n == 2 and float(np.hypot(*(pts[1] - pts[0]))) == 0.0:
+            if w[0] < w[1]:
+                cells[0] = np.empty((0, 2), dtype=np.float64)
+                bounded[0] = True
+            elif w[1] < w[0]:
+                cells[1] = np.empty((0, 2), dtype=np.float64)
+                bounded[1] = True
         return cells, bounded, neighbors, shared_lengths, edge_vectors
 
-    center = pts.mean(axis=0)
-    rel = pts - center
-    lifted = np.column_stack([rel[:, 0], rel[:, 1], rel[:, 0] ** 2 + rel[:, 1] ** 2 - w])
+    pts_scale = float(max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1])))
+    uniq_idx, rep_of = _dedup_weighted_seeds(pts, w, 1e-12 * pts_scale)
+    u_pts = pts[uniq_idx]
+    u_w = w[uniq_idx]
+    m_uniq = u_pts.shape[0]
+
+    def _fill_dominated_duplicates():
+        w_tol = 1e-12 * max(pts_scale * pts_scale, float(np.ptp(w)), 1e-300)
+        for i in range(n):
+            rep = int(rep_of[i])
+            if rep == i:
+                continue
+            if w[i] < w[rep] - w_tol or bounded[rep]:
+                cells[i] = np.empty((0, 2), dtype=np.float64)
+                bounded[i] = True
+
+    if m_uniq < 3 or pts_scale <= 0.0 or np.linalg.matrix_rank((u_pts - u_pts[0]) / pts_scale) < 2:
+        _fill_dominated_duplicates()
+        return cells, bounded, neighbors, shared_lengths, edge_vectors
+
+    center = u_pts.mean(axis=0)
+    rel = u_pts - center
+    scale = float(max(np.ptp(rel[:, 0]), np.ptp(rel[:, 1]), 1e-300))
+    u_rel = rel / scale
+    w_rel = (u_w - np.mean(u_w)) / (scale * scale)
+    lifted = np.column_stack([u_rel[:, 0], u_rel[:, 1], u_rel[:, 0] ** 2 + u_rel[:, 1] ** 2 - w_rel])
     try:
         hull = ConvexHull(lifted, qhull_options="Qt")
     except QhullError:
+        _fill_dominated_duplicates()
         return cells, bounded, neighbors, shared_lengths, edge_vectors
 
     eqs = hull.equations
@@ -465,43 +604,35 @@ def _laguerre_open_lower_hull(pts, w):
     lower_sims = simplices[lower_mask]
     lower_eqs = eqs[lower_mask]
     if lower_sims.shape[0] == 0:
+        _fill_dominated_duplicates()
         return cells, bounded, neighbors, shared_lengths, edge_vectors
 
-    # Dual vertex of each lower-hull facet in world coords: vx = -A/(2C) + cx
-    vx = -lower_eqs[:, 0] / (2.0 * lower_eqs[:, 2]) + center[0]
-    vy = -lower_eqs[:, 1] / (2.0 * lower_eqs[:, 2]) + center[1]
-    dual_verts = np.column_stack([vx, vy])
+    # Dual vertex of each lower-hull facet in centered coordinates relative to mean
+    vx_rel = scale * (-lower_eqs[:, 0] / (2.0 * lower_eqs[:, 2]))
+    vy_rel = scale * (-lower_eqs[:, 1] / (2.0 * lower_eqs[:, 2]))
+    dual_verts_rel = np.column_stack([vx_rel, vy_rel])
 
-    # Build oriented triangles (a, b, c) with positive 2D orientation
-    incident = [[] for _ in range(n)]
+    # Build oriented triangles (a, b, c) with strictly positive 2D orientation
+    incident = [[] for _ in range(m_uniq)]
     for t_idx, (a, b, c) in enumerate(lower_sims):
-        pa, pb, pc = rel[a], rel[b], rel[c]
+        pa, pb, pc = u_rel[a], u_rel[b], u_rel[c]
         cross = float((pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]))
-        tri = (a, b, c) if cross >= 0.0 else (a, c, b)
+        if abs(cross) <= 1e-14:
+            continue
+        tri = (a, b, c) if cross > 0.0 else (a, c, b)
         for pos in range(3):
             v0 = tri[pos]
             v1 = tri[(pos + 1) % 3]
             v2 = tri[(pos + 2) % 3]
             incident[v0].append((v1, v2, t_idx))
 
-    # Determine which seeds sit in the interior of the active lower-hull 2D region
-    active_verts = np.unique(lower_sims.ravel())
-    if active_verts.size >= 3 and np.linalg.matrix_rank(rel[active_verts]) >= 2:
-        try:
-            del_act = Delaunay(rel[active_verts])
-            interior_pts = del_act.find_simplex(rel) >= 0
-        except QhullError:
-            interior_pts = np.zeros(n, dtype=bool)
-    else:
-        interior_pts = np.zeros(n, dtype=bool)
-
-    for i in range(n):
-        inc = incident[i]
+    for u_i in range(m_uniq):
+        orig_i = int(uniq_idx[u_i])
+        inc = incident[u_i]
         if not inc:
-            # Buried (swallowed) inside lower hull -> area 0; on hull outside -> unbounded
-            if interior_pts[i]:
-                cells[i] = np.empty((0, 2), dtype=np.float64)
-                bounded[i] = True
+            # Buried (swallowed) above the lifted lower hull -> exact area 0
+            cells[orig_i] = np.empty((0, 2), dtype=np.float64)
+            bounded[orig_i] = True
             continue
 
         edge_map = {}
@@ -522,7 +653,7 @@ def _laguerre_open_lower_hull(pts, w):
         closed = False
         while cur in edge_map and visited <= len(edge_map):
             nxt, t_idx = edge_map[cur]
-            poly_list.append(dual_verts[t_idx])
+            poly_list.append(dual_verts_rel[t_idx])
             edge_neighbors.append(cur)
             visited += 1
             cur = nxt
@@ -534,13 +665,11 @@ def _laguerre_open_lower_hull(pts, w):
             continue
 
         poly_raw = np.asarray(poly_list, dtype=np.float64)
-        # Dual edge between tri(k-1) and tri(k) corresponds to edge cur=edge_neighbors[k]
-        # Compute shared edge lengths before deduplication maps duplicate Cocircular vertices
         m = len(poly_raw)
         scale_i = float(np.max(np.hypot(poly_raw[:, 0] - poly_raw[:, 0].mean(), poly_raw[:, 1] - poly_raw[:, 1].mean())))
         if scale_i <= 0.0:
-            cells[i] = np.empty((0, 2), dtype=np.float64)
-            bounded[i] = True
+            cells[orig_i] = np.empty((0, 2), dtype=np.float64)
+            bounded[orig_i] = True
             continue
         nbrs_i = []
         lens_i = []
@@ -550,22 +679,23 @@ def _laguerre_open_lower_hull(pts, w):
             p_curr = poly_raw[k]
             elen = float(np.hypot(p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]))
             if elen > 1e-12 * scale_i:
-                j = int(edge_neighbors[k])
-                nbrs_i.append(j)
+                j_orig = int(uniq_idx[int(edge_neighbors[k])])
+                nbrs_i.append(j_orig)
                 lens_i.append(elen)
-                vecs_i.append((pts[j] - pts[i]).copy())
+                vecs_i.append((pts[j_orig] - pts[orig_i]).copy())
 
         poly_clean = _dedup_clean_poly(poly_raw, tol_rel=1e-12)
         if len(poly_clean) < 3:
-            cells[i] = np.empty((0, 2), dtype=np.float64)
-            bounded[i] = True
+            cells[orig_i] = np.empty((0, 2), dtype=np.float64)
+            bounded[orig_i] = True
         else:
-            cells[i] = poly_clean
-            bounded[i] = True
-            neighbors[i] = np.asarray(nbrs_i, dtype=np.int64)
-            shared_lengths[i] = np.asarray(lens_i, dtype=np.float64)
-            edge_vectors[i] = np.asarray(vecs_i, dtype=np.float64) if vecs_i else np.empty((0, 2), dtype=np.float64)
+            cells[orig_i] = poly_clean + center[None, :]
+            bounded[orig_i] = True
+            neighbors[orig_i] = np.asarray(nbrs_i, dtype=np.int64)
+            shared_lengths[orig_i] = np.asarray(lens_i, dtype=np.float64)
+            edge_vectors[orig_i] = np.asarray(vecs_i, dtype=np.float64) if vecs_i else np.empty((0, 2), dtype=np.float64)
 
+    _fill_dominated_duplicates()
     return cells, bounded, neighbors, shared_lengths, edge_vectors
 
 
@@ -575,7 +705,8 @@ def voronoi_laguerre_cells(seeds, *, box=None, roi=None, weights=None):
     Supports open domains, periodic boxes ``[0, Lx) x [0, Ly)``, convex ROI
     polygon clipping (eliminating border ``NaN`` cells in finite tissue
     samples), and arbitrary scalar power weights :math:`w_i` (e.g.
-    :math:`w_i = R_i^2` or :math:`A_i / \\pi`).
+    :math:`w_i = R_i^2` or :math:`A_i / \\pi`). Note that ``box`` and ``roi``
+    cannot be combined simultaneously.
 
     Parameters
     ----------
@@ -614,6 +745,11 @@ def voronoi_laguerre_cells(seeds, *, box=None, roi=None, weights=None):
 
     box_t = _parse_box_2d(box)
     roi_ccw = _validate_convex_roi(roi) if roi is not None else None
+    if box_t is not None and roi_ccw is not None:
+        raise ValueError(
+            "box and roi cannot both be specified; periodic cells wrapping across "
+            "box boundaries cannot be represented as single ROI-clipped polygons."
+        )
 
     if weights is not None:
         w = np.asarray(weights, dtype=np.float64)
@@ -651,7 +787,8 @@ def voronoi_laguerre_cells(seeds, *, box=None, roi=None, weights=None):
         shared_lengths = [np.empty(0, dtype=np.float64) for _ in range(n)]
         edge_vectors = [np.empty((0, 2), dtype=np.float64) for _ in range(n)]
 
-        if n < 4 or np.linalg.matrix_rank(pts - pts[0]) < 2:
+        pts_scale = float(max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1])))
+        if n < 4 or pts_scale <= 0.0:
             return {
                 "cells": cells,
                 "bounded": bounded,
@@ -660,41 +797,73 @@ def voronoi_laguerre_cells(seeds, *, box=None, roi=None, weights=None):
                 "edge_vectors": edge_vectors,
                 "box": None,
             }
-        vor = Voronoi(pts)
-        verts_all = vor.vertices
-        for i in range(n):
-            reg = vor.regions[vor.point_region[i]]
+        uniq_idx, canon_of = _dedup_seed_indices(pts, 1e-12 * pts_scale)
+        pts_u = pts[uniq_idx]
+        if pts_u.shape[0] < 4 or np.linalg.matrix_rank((pts_u - pts_u[0]) / pts_scale) < 2:
+            return {
+                "cells": cells,
+                "bounded": bounded,
+                "neighbors": neighbors,
+                "shared_lengths": shared_lengths,
+                "edge_vectors": edge_vectors,
+                "box": None,
+            }
+        try:
+            origin_u = pts_u.mean(axis=0)
+            vor = Voronoi((pts_u - origin_u) / pts_scale)
+        except QhullError:
+            return {
+                "cells": cells,
+                "bounded": bounded,
+                "neighbors": neighbors,
+                "shared_lengths": shared_lengths,
+                "edge_vectors": edge_vectors,
+                "box": None,
+            }
+        verts_rel = vor.vertices * pts_scale
+        m_u = pts_u.shape[0]
+        bounded_u = np.zeros(m_u, dtype=bool)
+        for u_i, orig_i in enumerate(uniq_idx):
+            reg = vor.regions[vor.point_region[u_i]]
             if not reg or -1 in reg:
                 continue
-            poly = verts_all[reg]
-            if poly.shape[0] < 3:
+            poly_rel = verts_rel[reg]
+            if poly_rel.shape[0] < 3:
                 continue
-            poly_c = poly.mean(axis=0)
-            rel = poly - poly_c
-            poly = poly[np.argsort(np.arctan2(rel[:, 1], rel[:, 0]))]
-            poly = _dedup_clean_poly(poly)
-            if len(poly) >= 3:
-                cells[i] = poly
-                bounded[i] = True
+            poly_c = poly_rel.mean(axis=0)
+            rel = poly_rel - poly_c
+            poly_rel = poly_rel[np.argsort(np.arctan2(rel[:, 1], rel[:, 0]))]
+            poly_rel = _dedup_clean_poly(poly_rel)
+            if len(poly_rel) >= 3:
+                cells[int(orig_i)] = poly_rel + origin_u[None, :]
+                bounded[int(orig_i)] = True
+                bounded_u[u_i] = True
 
+        ridge_tol = 1e-11 * pts_scale
         nbr_lists = [[] for _ in range(n)]
         len_lists = [[] for _ in range(n)]
         vec_lists = [[] for _ in range(n)]
-        for (p_i, p_j), (v0, v1) in zip(vor.ridge_points, vor.ridge_vertices):
+        for (u_i, u_j), (v0, v1) in zip(vor.ridge_points, vor.ridge_vertices):
             if v0 == -1 or v1 == -1:
                 continue
-            elen = float(np.hypot(*(verts_all[v1] - verts_all[v0])))
-            if elen <= 1e-14:
+            elen = float(np.hypot(*(verts_rel[v1] - verts_rel[v0])))
+            if elen <= ridge_tol:
                 continue
-            if bounded[p_i]:
-                nbr_lists[p_i].append(int(p_j))
+            p_i = int(uniq_idx[u_i])
+            p_j = int(uniq_idx[u_j])
+            if bounded_u[u_i]:
+                nbr_lists[p_i].append(p_j)
                 len_lists[p_i].append(elen)
                 vec_lists[p_i].append((pts[p_j] - pts[p_i]).copy())
-            if bounded[p_j]:
-                nbr_lists[p_j].append(int(p_i))
+            if bounded_u[u_j]:
+                nbr_lists[p_j].append(p_i)
                 len_lists[p_j].append(elen)
                 vec_lists[p_j].append((pts[p_i] - pts[p_j]).copy())
         for i in range(n):
+            c = int(canon_of[i])
+            if c != i and bounded[c]:
+                cells[i] = np.empty((0, 2), dtype=np.float64)
+                bounded[i] = True
             if nbr_lists[i]:
                 neighbors[i] = np.asarray(nbr_lists[i], dtype=np.int64)
                 shared_lengths[i] = np.asarray(len_lists[i], dtype=np.float64)
@@ -709,7 +878,7 @@ def voronoi_laguerre_cells(seeds, *, box=None, roi=None, weights=None):
             "box": None,
         }
 
-    # Case 2 & 3: ROI-clipped and/or Periodic box
+    # Case 2 & 3: ROI-clipped or Periodic box
     w_eff = np.zeros(n, dtype=np.float64) if w is None else w
     if box_t is not None:
         lx, ly = box_t
@@ -739,9 +908,7 @@ def voronoi_laguerre_cells(seeds, *, box=None, roi=None, weights=None):
         tiled_pts = pts
         tiled_w = w_eff
         tiled_orig = np.arange(n, dtype=np.int64)
-        scale_ref = float(
-            max(np.ptp(roi_ccw[:, 0]), np.ptp(roi_ccw[:, 1]), 1.0)
-        )
+        scale_ref = float(max(np.ptp(roi_ccw[:, 0]), np.ptp(roi_ccw[:, 1])))
 
     cells = [None] * n
     bounded = np.ones(n, dtype=bool)
@@ -755,12 +922,12 @@ def voronoi_laguerre_cells(seeds, *, box=None, roi=None, weights=None):
         if box_t is not None:
             lx, ly = box_t
             sx, sy = float(pts[i, 0]), float(pts[i, 1])
-            # Exact periodic guarantee: equal-weight ghost shifts bound cell inside +/- L/2
+            # Slightly larger than +/- L/2 so all 4 periodic self-ghosts actively clip and claim edges
             init_poly = np.array([
-                [sx - 0.5 * lx, sy - 0.5 * ly],
-                [sx + 0.5 * lx, sy - 0.5 * ly],
-                [sx + 0.5 * lx, sy + 0.5 * ly],
-                [sx - 0.5 * lx, sy + 0.5 * ly],
+                [sx - 0.55 * lx, sy - 0.55 * ly],
+                [sx + 0.55 * lx, sy - 0.55 * ly],
+                [sx + 0.55 * lx, sy + 0.55 * ly],
+                [sx - 0.55 * lx, sy + 0.55 * ly],
             ], dtype=np.float64)
         else:
             init_poly = roi_ccw
@@ -768,6 +935,7 @@ def voronoi_laguerre_cells(seeds, *, box=None, roi=None, weights=None):
         poly_i, nbrs_i, lens_i, vecs_i = _clip_laguerre_cell_exact(
             pts[i],
             w_eff[i],
+            i,
             init_poly,
             tiled_pts[keep_cand],
             tiled_w[keep_cand],
@@ -775,55 +943,20 @@ def voronoi_laguerre_cells(seeds, *, box=None, roi=None, weights=None):
             scale_ref,
         )
 
-        # Apply optional ROI clip on top of periodic cell and re-filter active neighbor edges
-        if box_t is not None and roi_ccw is not None and len(poly_i) >= 3:
-            poly_i = clip_polygon_convex(poly_i, roi_ccw)
-            if len(poly_i) >= 3 and nbrs_i.size > 0:
-                # Re-verify edges touching original neighbor bisectors after ROI cut
-                poly_u = poly_i - pts[i][None, :]
-                m_v = len(poly_u)
-                poly_scale = float(np.max(np.hypot(poly_u[:, 0] - poly_u[:, 0].mean(), poly_u[:, 1] - poly_u[:, 1].mean())))
-                edge_tol = 1e-7 * max(poly_scale, scale_ref, 1.0)
-                keep_e = []
-                # Use previously matched vectors to match surviving edges
-                norm_v = np.hypot(vecs_i[:, 0], vecs_i[:, 1])
-                valid_v = norm_v > 0.0
-                if np.any(valid_v):
-                    v_sub = vecs_i[valid_v]
-                    id_sub = nbrs_i[valid_v]
-                    dw_sub = w_eff[id_sub] - w_eff[i]
-                    nv = v_sub / norm_v[valid_v, None]
-                    cv = (norm_v[valid_v] ** 2 - dw_sub) / (2.0 * norm_v[valid_v])
-                    res_v = np.abs(nv @ poly_u.T - cv[:, None])
-                    new_ids, new_lens, new_vecs = [], [], []
-                    for e in range(m_v):
-                        p0, p1 = poly_u[e], poly_u[(e + 1) % m_v]
-                        dx_e, dy_e = float(p1[0] - p0[0]), float(p1[1] - p0[1])
-                        elen = float(np.hypot(dx_e, dy_e))
-                        if elen <= 1e-12 * max(poly_scale, 1.0):
-                            continue
-                        out_nx, out_ny = dy_e / elen, -dx_e / elen
-                        line_err = np.maximum(res_v[:, e], res_v[:, (e + 1) % m_v])
-                        align = nv[:, 0] * out_nx + nv[:, 1] * out_ny
-                        vm = (line_err <= edge_tol) & (align > 0.99)
-                        if np.any(vm):
-                            cm = np.nonzero(vm)[0]
-                            best = cm[int(np.argmin(line_err[cm]))]
-                            new_ids.append(int(id_sub[best]))
-                            new_lens.append(elen)
-                            new_vecs.append(v_sub[best].copy())
-                    nbrs_i = np.asarray(new_ids, dtype=np.int64)
-                    lens_i = np.asarray(new_lens, dtype=np.float64)
-                    vecs_i = np.asarray(new_vecs, dtype=np.float64) if new_vecs else np.empty((0, 2), dtype=np.float64)
-            elif len(poly_i) < 3:
-                nbrs_i = np.empty(0, dtype=np.int64)
-                lens_i = np.empty(0, dtype=np.float64)
-                vecs_i = np.empty((0, 2), dtype=np.float64)
-
         cells[i] = poly_i
         neighbors[i] = nbrs_i
         shared_lengths[i] = lens_i
         edge_vectors[i] = vecs_i
+
+    # Guarantee no neighbor link points to a swallowed/ROI-empty zero-area cell
+    non_empty = np.array([len(c) >= 3 for c in cells], dtype=bool)
+    for i in range(n):
+        if neighbors[i].size > 0:
+            keep = non_empty[neighbors[i]]
+            if not np.all(keep):
+                neighbors[i] = neighbors[i][keep]
+                shared_lengths[i] = shared_lengths[i][keep]
+                edge_vectors[i] = edge_vectors[i][keep]
 
     return {
         "cells": cells,
@@ -926,28 +1059,36 @@ def tissue_order_parameters(
     if ord_t and max_s < max(ord_t):
         max_s = max(ord_t)
 
-    res = imt_pointpattern(
+    wanted_req, _ = _parse_compute_2d(compute)
+    res_full = imt_pointpattern(
         seeds,
         box=box,
         roi=roi,
         weights=weights,
         max_s=max_s,
-        compute=compute,
+        compute=list(wanted_req | {"isoper", "w102_beta"}),
         neighbor_orders=ord_t,
     )
-    valid_cell = np.isfinite(res["isoper"])
-    res["mean_isoper"] = float(np.mean(res["isoper"][valid_cell])) if np.any(valid_cell) else np.nan
-    valid_beta = np.isfinite(res["w102_beta"])
-    res["mean_w102_beta"] = float(np.mean(res["w102_beta"][valid_beta])) if np.any(valid_beta) else np.nan
+    allowed_base = {entry[0] for entry in _output_schema_for_wanted(wanted_req, max_s)}
+    res = {
+        k: v
+        for k, v in res_full.items()
+        if k in allowed_base or "_bond_" in k or "_neighbor_" in k
+    }
+
+    valid_cell = np.isfinite(res_full["isoper"])
+    res["mean_isoper"] = float(np.mean(res_full["isoper"][valid_cell])) if np.any(valid_cell) else np.nan
+    valid_beta = np.isfinite(res_full["w102_beta"])
+    res["mean_w102_beta"] = float(np.mean(res_full["w102_beta"][valid_beta])) if np.any(valid_beta) else np.nan
     for p in ord_t:
-        pb = res[f"psi_bond_{p}"]
-        qb = res[f"q_bond_{p}"]
+        pb = res_full[f"psi_bond_{p}"]
+        qb = res_full[f"q_bond_{p}"]
         vb = np.isfinite(qb)
         res[f"mean_q_bond_{p}"] = float(np.mean(qb[vb])) if np.any(vb) else np.nan
         res[f"global_psi_bond_{p}"] = float(np.abs(np.mean(pb[vb]))) if np.any(vb) else np.nan
 
-        pn = res[f"psi_neighbor_{p}"]
-        qn = res[f"q_neighbor_{p}"]
+        pn = res_full[f"psi_neighbor_{p}"]
+        qn = res_full[f"q_neighbor_{p}"]
         vn = np.isfinite(qn)
         res[f"mean_q_neighbor_{p}"] = float(np.mean(qn[vn])) if np.any(vn) else np.nan
         res[f"global_psi_neighbor_{p}"] = float(np.abs(np.mean(pn[vn]))) if np.any(vn) else np.nan
@@ -998,7 +1139,7 @@ def tissue_gnn_features(
         ``'node_irreps'`` ``(N, max_s, 2)``, ``'irrep_orders'``, and
         ``'cell_features'``.
     """
-    from .imt2d import imt_pointpattern
+    from .imt2d import _pointpattern_from_tess
 
     max_s = _validate_max_s(max_s)
     if max_s < 1:
@@ -1006,29 +1147,27 @@ def tissue_gnn_features(
     ord_t = _parse_neighbor_orders(orders)
     eff_max_s = max(max_s, max(ord_t)) if ord_t else max_s
 
+    wanted_req, _ = _parse_compute_2d(compute)
     tess = voronoi_laguerre_cells(seeds, box=box, roi=roi, weights=weights)
     n = len(tess["cells"])
-    feats = imt_pointpattern(
-        seeds,
-        box=box,
-        roi=roi,
-        weights=weights,
+    feats_full = _pointpattern_from_tess(
+        tess,
         max_s=eff_max_s,
-        compute=compute,
+        compute=list(wanted_req | set(_IMT_KEYS)),
         neighbor_orders=ord_t,
     )
 
     scalar_cols = [
-        ("area", feats["area"]),
-        ("perimeter", feats["perimeter"]),
-        ("isoper", feats["isoper"]),
-        ("w102_beta", feats["w102_beta"]),
+        ("area", feats_full["area"]),
+        ("perimeter", feats_full["perimeter"]),
+        ("isoper", feats_full["isoper"]),
+        ("w102_beta", feats_full["w102_beta"]),
     ]
     for s in range(2, max_s + 1):
-        scalar_cols.append((f"q_{s}", feats["q"][:, s]))
+        scalar_cols.append((f"q_{s}", feats_full["q"][:, s]))
     for p in ord_t:
-        scalar_cols.append((f"q_bond_{p}", feats[f"q_bond_{p}"]))
-        scalar_cols.append((f"q_neighbor_{p}", feats[f"q_neighbor_{p}"]))
+        scalar_cols.append((f"q_bond_{p}", feats_full[f"q_bond_{p}"]))
+        scalar_cols.append((f"q_neighbor_{p}", feats_full[f"q_neighbor_{p}"]))
 
     scalar_names = [name for name, _ in scalar_cols]
     node_scalars = (
@@ -1039,25 +1178,45 @@ def tissue_gnn_features(
     # Normalized SO(2)-steerable irreps hat_psi_s = psi_s / psi_0 for s = 1..max_s
     node_irreps = np.full((n, max_s, 2), np.nan, dtype=np.float64)
     if n > 0:
-        psi0 = feats["psi"][:, 0].real
+        psi0 = feats_full["psi"][:, 0].real
         valid0 = np.isfinite(psi0) & (psi0 > 0.0)
         denom = np.where(valid0, psi0, 1.0)[:, None]
-        hat = feats["psi"][:, 1:max_s + 1] / denom
+        hat = feats_full["psi"][:, 1:max_s + 1] / denom
         hat[~valid0, :] = np.nan + 1j * np.nan
         node_irreps[:, :, 0] = hat.real
         node_irreps[:, :, 1] = hat.imag
 
-    # Build deterministic directed edge list from shared Voronoi/Laguerre ridges
+    allowed_base = {entry[0] for entry in _output_schema_for_wanted(wanted_req, eff_max_s)}
+    feats = {
+        k: v
+        for k, v in feats_full.items()
+        if k in allowed_base or "_bond_" in k or "_neighbor_" in k
+    }
+
+    # Build deterministic directed edge list between valid bounded non-empty cells
+    non_empty = np.array(
+        [
+            bool(tess["bounded"][idx])
+            and tess["cells"][idx] is not None
+            and len(tess["cells"][idx]) >= 3
+            for idx in range(n)
+        ],
+        dtype=bool,
+    )
     src_list = []
     dst_list = []
     vec_list = []
     len_list = []
     for i in range(n):
+        if not non_empty[i]:
+            continue
         nbrs_i = tess["neighbors"][i]
         vecs_i = tess["edge_vectors"][i]
         lens_i = tess["shared_lengths"][i]
         for k in range(nbrs_i.size):
             j = int(nbrs_i[k])
+            if not non_empty[j]:
+                continue
             if n > 1 and j == i and box is None:
                 continue
             src_list.append(i)
@@ -1066,13 +1225,18 @@ def tissue_gnn_features(
             len_list.append(float(lens_i[k]))
 
     if src_list:
-        edge_index = np.vstack([
-            np.asarray(src_list, dtype=np.int64),
-            np.asarray(dst_list, dtype=np.int64),
-        ])
+        src_arr = np.asarray(src_list, dtype=np.int64)
+        dst_arr = np.asarray(dst_list, dtype=np.int64)
         edge_vec = np.asarray(vec_list, dtype=np.float64)
-        edge_dist = np.hypot(edge_vec[:, 0], edge_vec[:, 1])
         edge_shared_length = np.asarray(len_list, dtype=np.float64)
+        if box is None:
+            order = np.lexsort((dst_arr, src_arr))
+            src_arr = src_arr[order]
+            dst_arr = dst_arr[order]
+            edge_vec = edge_vec[order]
+            edge_shared_length = edge_shared_length[order]
+        edge_index = np.vstack([src_arr, dst_arr])
+        edge_dist = np.hypot(edge_vec[:, 0], edge_vec[:, 1])
     else:
         edge_index = np.empty((2, 0), dtype=np.int64)
         edge_vec = np.empty((0, 2), dtype=np.float64)

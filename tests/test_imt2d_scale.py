@@ -271,3 +271,33 @@ class TestWave2Validation:
             imt_label_image(lbl, smooth="gaussian", smooth_sigma=0.0)
         with pytest.raises(ValueError):
             imt_label_image(lbl, smooth="sdf", smooth_sigma=-0.1)
+
+
+class TestBatch1LabelFixes:
+    def test_regular_method_extreme_levels_match_imt_image(self):
+        lbl = np.zeros((10, 10), dtype=np.int32)
+        lbl[3:7, 3:7] = 1
+        for lvl in (0.0, 1.0, 1.5, -0.5):
+            r_imt = imt_label_image(lbl, level=lvl, method="regular", compute="imt")[1]
+            r_all = imt_label_image(lbl, level=lvl, method="regular", compute="all")[1]
+            ref = imt_image((lbl == 1).astype(np.float64), threshold=lvl, method="regular")
+            assert r_imt["area"] == pytest.approx(ref["area"], abs=1e-13)
+            assert r_imt["perimeter"] == pytest.approx(ref["perimeter"], abs=1e-13)
+            assert r_all["area"] == pytest.approx(ref["area"], abs=1e-13)
+            assert r_all["perimeter"] == pytest.approx(ref["perimeter"], abs=1e-13)
+
+    def test_uint64_high_bit_labels_preserved(self):
+        big1 = np.uint64((1 << 63) + 5)
+        big2 = np.uint64((1 << 55) + 1)
+        lbl = np.zeros((12, 12), dtype=np.uint64)
+        lbl[2:5, 2:5] = big1
+        lbl[7:10, 7:10] = big2
+
+        arr = imt_label_image(lbl, return_format="arrays")
+        tab = imt_label_image(lbl, return_format="table")
+        dic = imt_label_image(lbl, return_format="dict")
+        assert arr["label"].dtype == np.uint64
+        assert set(arr["label"].tolist()) == {int(big1), int(big2)}
+        assert tab["label"].dtype == np.uint64
+        assert set(dic.keys()) == {int(big1), int(big2)}
+
