@@ -1,0 +1,100 @@
+site_name: pykarambola
+site_description: Python implementation of Karambola – Minkowski tensor morphometry of 3D structures
+site_url: https://ishihara-synthmorph.github.io/pykarambola/
+repo_url: https://github.com/Ishihara-SynthMorph/pykarambola
+repo_name: Ishihara-SynthMorph/pykarambola
+copyright: Copyright &copy; 2026 Keisuke Ishihara, Yajushi Khurana
+
+hooks:
+  - docs/hooks.py
+
+exclude_docs: |
+  hooks.py
+  __pycache__/
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [.]
+          options:
+            docstring_style: numpy
+            show_source: true
+            show_root_heading: true
+            show_root_full_path: false
+            members_order: source
+            heading_level: 2
+  - mkdocs-jupyter:
+      include: ["*.ipynb"]
+      execute: false
+      include_source: true
+      ignore_h1_titles: true
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+nav:
+  - Home: index.md
+  - Getting Started: getting-started.md
+  - Math Reference: minkowski_tensors.md
+  - Examples:
+      - Mesh API Tour: examples/demo.ipynb
+      - Segmentation Workflow: examples/segmentation_workflow.ipynb
+      - Multi-Label Image Workflow: examples/multilabel_image_workflow.ipynb
+      - Minkowski Additivity: examples/minkowski_additivity.ipynb
+      - Parallel Processing: examples/parallel_processing.ipynb
+  - API Reference:
+      - High-Level API: api/index.md
+      - File I/O: api/io.md
+      - Core & Low-Level: api/low_level.md
+      - CLI: api/cli.md
+  - Project:
+      - Changelog: changelog.md
+      - Contributing: contributing.md
