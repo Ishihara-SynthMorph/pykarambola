@@ -1,6 +1,6 @@
 site_name: pykarambola
 site_description: Python implementation of Karambola – Minkowski tensor morphometry of 3D structures
-site_url: https://ishihara-synthmorph.github.io/pykarambola/
+site_url: https://pykarambola.readthedocs.io/
 repo_url: https://github.com/Ishihara-SynthMorph/pykarambola
 repo_name: Ishihara-SynthMorph/pykarambola
 copyright: Copyright &copy; 2026 Keisuke Ishihara, Yajushi Khurana
@@ -10,6 +10,7 @@ hooks:
 
 exclude_docs: |
   hooks.py
+  requirements.txt
   __pycache__/
 
 theme:
