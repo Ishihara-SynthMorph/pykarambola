@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64", "numpy>=1.22", "cython>=3.0"]
+requires = ["setuptools>=77.0.0", "numpy>=1.22", "cython>=3.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "pykarambola"
 version = "0.7.1"
 description = "Python implementation of Karambola – Minkowski tensor morphometry of 3D structures"
 readme = "README.md"
-license = {file = "LICENSE"}
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 keywords = [
     "minkowski", "tensors", "bioimage", "morphometry",
@@ -16,7 +17,6 @@ keywords = [
     "minkowski-functionals", "triangulated-surface", "image-analysis",
 ]
 classifiers = [
-    "License :: OSI Approved :: BSD License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
