@@ -2436,8 +2436,132 @@ class TestFilterByDegree:
         assert filter_by_degree({}, 1) == {}
         assert filter_by_degree({}, (1, 2, 3)) == {}
 
-    @pytest.mark.parametrize('bad_degree', [0, 4, -1, True, False, (1, 4), [0, 2], (True, 2), [1, False]])
+    @pytest.mark.parametrize('bad_degree', [
+        0, 4, -1, True, False, np.bool_(True), 2.0, None, "12", b"1",
+        (1, 4), [0, 2], (True, 2), [1, False], [1, np.bool_(True)], (1, 2.0),
+    ])
     def test_invalid_degree_raises(self, sample_tensors, bad_degree):
         inv3 = compute_invariants(sample_tensors, max_degree=3, symmetry='SO3')
         with pytest.raises(ValueError, match="degree values must be 1, 2, or 3"):
             filter_by_degree(inv3, bad_degree)
+
+
+# =============================================================================
+# TestInteropAndCollisionGuards
+# =============================================================================
+
+class TestInteropAndCollisionGuards:
+    """Regression tests for MSM key filtering, compute='all', collisions, and dedup parity."""
+
+    def test_msm_summary_keys_dropped_with_warning(self):
+        verts, faces = _box_mesh_so2(3.0, 2.0, 1.0)
+        t_msm = minkowski_tensors(
+            verts, faces, compute=['w000', 'msm'], msm_max_l=2, compute_eigensystems=False
+        )
+        assert t_msm['msm_ql'].shape == (3,)
+        assert t_msm['msm_wl'].shape == (3,)
+
+        with pytest.warns(UserWarning, match="spherical Minkowski summary keys"):
+            inv = compute_invariants(t_msm, max_degree=2, symmetry='SO3')
+        assert set(inv.keys()) == {'w000'}
+
+        with pytest.warns(UserWarning, match="decompose_all: ignoring spherical Minkowski summary keys"):
+            dec = decompose_all(t_msm)
+        assert set(dec.keys()) == {('w000', '0e')}
+
+    def test_compute_all_raises_clear_value_error(self):
+        import warnings
+
+        verts, faces = _box_mesh_so2(3.0, 2.0, 1.0)
+        t_all = minkowski_tensors(verts, faces, compute='all')
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match=r"Unsupported tensor shape for 'w10[34]'.*compute='standard'"):
+                compute_invariants(t_all, symmetry='SO3')
+        messages = [str(w.message) for w in caught]
+        assert any("non-tensor eigensystem keys" in m for m in messages)
+        assert any("spherical Minkowski summary keys" in m for m in messages)
+
+    def test_reserved_prefix_custom_tensor_warns(self):
+        with pytest.warns(UserWarning, match="reserved invariant prefix"):
+            inv = compute_invariants({'dot_metric': 3.5}, max_degree=1, symmetry='O3')
+        assert inv == {'dot_metric': 3.5}
+
+    def test_underscore_key_collision_raises(self):
+        tensors = {
+            'a': np.array([1.0, 0.0, 0.0]),
+            'a_b': np.array([0.0, 1.0, 0.0]),
+            'b_c': np.array([0.0, 0.0, 1.0]),
+            'c': np.array([1.0, 1.0, 1.0]),
+        }
+        with pytest.raises(ValueError, match="key collision"):
+            compute_invariants(tensors, max_degree=2, symmetry='O3')
+
+    def test_cross_degree_key_collision_raises(self):
+        tensors = {
+            'dot_v_v': 99.0,
+            'v': np.array([1.0, 0.0, 0.0]),
+        }
+        with pytest.warns(UserWarning, match="reserved invariant prefix"):
+            with pytest.raises(ValueError, match="key collision"):
+                compute_invariants(tensors, max_degree=2, symmetry='O3')
+
+    def test_so2_rank2_zz_collision_raises(self):
+        tensors = {
+            'a': np.eye(3),
+            'a_zz': np.eye(3) * 2.0,
+        }
+        with pytest.raises(ValueError, match="SO\\(2\\) degree-1 key collision"):
+            compute_invariants(tensors, max_degree=1, symmetry='SO2')
+
+    def test_dedup_consistency_when_w100_is_rank2(self):
+        tensors = {
+            'w100': np.eye(3),
+            'w102': np.eye(3) * 2.0,
+        }
+        inv_so3 = compute_invariants(tensors, max_degree=1, symmetry='SO3', deduplicate_scalars=True)
+        inv_so2 = compute_invariants(tensors, max_degree=1, symmetry='SO2', deduplicate_scalars=True)
+        assert 'w100' in inv_so3 and 'w102' in inv_so3
+        assert 'w100' in inv_so2 and 'w102' in inv_so2
+
+
+# =============================================================================
+# TestNumericalRank
+# =============================================================================
+
+class TestNumericalRank:
+    """Verify full linear independence across standard 14-tensor inputs (Issue #102)."""
+
+    @pytest.mark.parametrize('symmetry,expected_dim,n_samples', [
+        ('O3',  155, 220),
+        ('SO3', 219, 300),
+        ('O2',  424, 500),
+        ('SO2', 814, 900),
+    ])
+    def test_full_numerical_rank(self, symmetry, expected_dim, n_samples):
+        rng = np.random.default_rng(1234)
+        rows = []
+        for _ in range(n_samples):
+            d = {
+                'w000': float(rng.standard_normal()),
+                'w100': float(rng.standard_normal()),
+                'w200': float(rng.standard_normal()),
+                'w300': float(rng.standard_normal()),
+            }
+            for k in ('w010', 'w110', 'w210', 'w310'):
+                d[k] = rng.standard_normal(3)
+            for k in ('w020', 'w120', 'w220', 'w320', 'w102', 'w202'):
+                A = rng.standard_normal((3, 3))
+                d[k] = 0.5 * (A + A.T)
+            rows.append(list(compute_invariants(d, max_degree=3, symmetry=symmetry).values()))
+
+        X = np.asarray(rows, dtype=float)
+        assert X.shape == (n_samples, expected_dim)
+        col_norms = np.linalg.norm(X, axis=0)
+        Xn = X / np.maximum(col_norms, 1e-15)
+        sv = np.linalg.svd(Xn, compute_uv=False)
+        rank = int(np.sum(sv > 1e-8 * sv[0]))
+        assert rank == expected_dim, (
+            f"{symmetry}: expected full rank {expected_dim}, got {rank} "
+            f"(min_sv/max_sv={sv[-1]/sv[0]:.3e})"
+        )

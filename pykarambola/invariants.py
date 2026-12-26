@@ -295,6 +295,9 @@ def decompose_all(tensors_dict: dict[str, np.ndarray | float]) -> dict[tuple[str
     Derived eigensystem keys (``*_eigvals``, ``*_eigvecs``) and spherical
     Minkowski summary keys (``msm_ql``, ``msm_wl``) from ``minkowski_tensors``
     are dropped with a warning, since they are not Cartesian rank 0–2 tensors.
+    Rank-2 ``(3, 3)`` inputs are symmetrized via ``(M + M.T) / 2`` before
+    decomposition, silently discarding any antisymmetric part (standard rank-2
+    Minkowski tensors are already symmetric).
 
     Parameters
     ----------
@@ -354,16 +357,19 @@ def _degree1_scalars(
     scalars = _collect_by_irrep(decomposed, '0e')
     result = {}
 
-    # Track which tensor names are present (for dependency checking)
-    tensor_names = {name for name, _ in scalars}
+    # Match _so2_degree1_scalars: only skip a rank-2 trace when its base
+    # tensor is actually present as a rank-0 scalar (not a rank-2 matrix).
+    rank0_names = {name for name, _ in scalars if (name, '2e') not in decomposed}
 
     for name, val in scalars:
-        # Check if this is a trace that duplicates another scalar
-        if deduplicate and name in _KNOWN_TRACE_DEPS:
-            base_scalar = _KNOWN_TRACE_DEPS[name]
-            if base_scalar in tensor_names:
-                # Skip this trace — it's linearly dependent on the base scalar
-                continue
+        if (
+            deduplicate
+            and name in _KNOWN_TRACE_DEPS
+            and (name, '2e') in decomposed
+            and _KNOWN_TRACE_DEPS[name] in rank0_names
+        ):
+            # Skip this trace — it's linearly dependent on the rank-0 base scalar
+            continue
         result[name] = float(val)
 
     return result
@@ -707,9 +713,11 @@ def compute_invariants(
     The output is intended as a generating set of features, not a proven
     minimal basis. Apart from the two trace identities removed when
     ``deduplicate_scalars=True`` (Tr(w102) = w100 so Tr(w102)/3 = w100/3;
-    Tr(w202) = w200 so Tr(w202)/3 = w200/3), linear dependencies among
-    higher-degree terms (e.g. Cayley-Hamilton relations among triple traces)
-    are not eliminated, and completeness has not been formally verified.
+    Tr(w202) = w200 so Tr(w202)/3 = w200/3), algebraic (polynomial)
+    dependencies among higher-degree terms are not eliminated (while all
+    degree 1–3 features for the 14 standard tensors are linearly independent
+    as polynomials, algebraic relations among products of invariants exist),
+    and completeness as a full integrity basis has not been formally verified.
 
     Parameters
     ----------
@@ -749,8 +757,9 @@ def compute_invariants(
     Returns
     -------
     dict[str, float]
-        Mapping from invariant label to computed value. Labels are deterministic
-        and sorted lexicographically by tensor name.
+        Mapping from invariant label to computed value. Labels are deterministic,
+        grouped by polynomial degree and invariant family, with tensors ordered
+        lexicographically within each contraction loop.
 
     Notes
     -----
@@ -765,6 +774,11 @@ def compute_invariants(
     scalar keys requested via a custom ``compute=[...]`` list (``*_beta``,
     ``*_trace``, ``*_trace_ratio``) are treated as rank-0 degree-1 scalars
     (note that ``*_trace`` duplicates the corresponding rank-2 trace feature).
+
+    Rank-2 symmetrization: ``(3, 3)`` inputs are symmetrized via
+    ``(M + M.T) / 2`` before decomposition, silently discarding any
+    antisymmetric part (standard rank-2 Minkowski tensors are already
+    symmetric).
 
     Reserved prefixes and naming collisions: Custom tensor names should not
     start with any reserved invariant prefix (``dot_``, ``frob_``, ``dot1_``,

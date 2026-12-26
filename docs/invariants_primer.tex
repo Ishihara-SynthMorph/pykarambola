@@ -46,7 +46,7 @@ the object's orientation in space.
 A \emph{rotation-invariant} descriptor assigns the same number to a shape
 regardless of how it is rotated.
 This primer develops the invariant construction for two complementary sources
-of shape data, both under active development in our group:
+of shape data, commonly used for 3-D biological morphometry:
 
 \begin{itemize}
   \item \textbf{pykarambola} — computes \emph{Minkowski tensors}
@@ -72,7 +72,7 @@ The systematic framework's main contribution beyond current usage is the
 \emph{cross-tensor} invariants: contractions between two or three different
 tensors simultaneously, which cannot be recovered from the eigenvalues of any
 individual tensor.
-Section~\ref{sec:existing} at the end of this primer maps current outputs
+Section~\ref{sec:existing} maps current outputs
 explicitly onto the framework.
 
 The central observation of this primer is that both packages follow the same
@@ -110,7 +110,7 @@ Four levels appear throughout this primer and are worth naming precisely from th
 \noindent
 Sections~\ref{sec:equivariants}--\ref{sec:parity} develop the mathematics in
 increasing detail.
-Section~\ref{sec:walkthrough} is a line-by-line walkthrough of the pykarambola
+Section~\ref{sec:walkthrough} is a walkthrough of the core pykarambola
 implementation.
 Sections~\ref{sec:existing}--\ref{sec:spharm} cover three extensions:
 how current pykarambola outputs relate to the framework, axis-aware (SO(2))
@@ -138,7 +138,7 @@ for all $g$), i.e.\ $f(g \cdot x) = f(x)$.
 \begin{itemize}
   \item \textbf{Rank-0 (scalar)}: volume $w_{000}$, surface area $w_{100}$, etc.\ are
         invariant (no factor of $R$).
-  \item \textbf{Rank-1 (vector)}: the surface centroid $\mathbf{c} = w_{010}/w_{000}$
+  \item \textbf{Rank-1 (vector)}: the volume centroid $\mathbf{c} = w_{010}/w_{000}$
         satisfies $\mathbf{c}(R\cdot K) = R\,\mathbf{c}(K)$, so it is equivariant
         with $\rho(R) = R$ (the defining representation of SO(3)).
   \item \textbf{Rank-2 (matrix)}: the moment tensor $w_{020}$ satisfies
@@ -200,7 +200,7 @@ where $M_\mathrm{sym} = (M + M^\top)/2$.
 In pykarambola (\texttt{pykarambola/invariants.py}):
 \begin{lstlisting}
 def _trace_rank2(M):
-    return np.trace(M) / 3.0          # l=0 component (float)
+    return float(np.trace(M) / 3.0)   # l=0 component (float)
 
 def _traceless_rank2(M):
     M_sym = (M + M.T) / 2.0
@@ -352,6 +352,9 @@ never computed.
 
 All invariant code lives in \texttt{pykarambola/invariants.py}.
 The public entry point is \texttt{compute\_invariants()}.
+For clarity, the excerpts below omit input validation, eigensystem/MSM key
+filtering (\texttt{\_drop\_non\_tensor\_keys}), collision checks, and the
+\texttt{SO2}/\texttt{O2} branch (Section~\ref{sec:so2}).
 
 \subsection*{Step 1 — Decompose into irreps}
 
