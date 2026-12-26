@@ -10,20 +10,36 @@ jobs:
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
+      - name: Build Slack payload
+        id: payload
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
+        run: |
+          PAYLOAD=$(jq -cn \
+            --arg url "$PR_URL" \
+            --arg number "$PR_NUMBER" \
+            --arg title "$PR_TITLE" \
+            --arg merged_by "$MERGED_BY" \
+            '($title | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")) as $safe_title |
+             {
+               blocks: [
+                 {
+                   type: "section",
+                   text: {
+                     type: "mrkdwn",
+                     text: ":merged: *<\($url)|#\($number): \($safe_title)>* merged into `main` by *\($merged_by)*"
+                   }
+                 }
+               ]
+             }')
+          printf 'json=%s\n' "$PAYLOAD" >> "$GITHUB_OUTPUT"
+
       - name: Notify Slack
         uses: slackapi/slack-github-action@v4
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           webhook-type: incoming-webhook
-          payload: |
-            {
-              "blocks": [
-                {
-                  "type": "section",
-                  "text": {
-                    "type": "mrkdwn",
-                    "text": ":merged: *<${{ github.event.pull_request.html_url }}|#${{ github.event.pull_request.number }}: ${{ github.event.pull_request.title }}>* merged into `main` by *${{ github.event.pull_request.merged_by.login }}*"
-                  }
-                }
-              ]
-            }
+          payload: ${{ steps.payload.outputs.json }}

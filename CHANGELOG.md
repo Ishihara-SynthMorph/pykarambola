@@ -19,6 +19,28 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.7.1] - 2026-12-07
+
+### Added
+- Console script entry point `pykarambola` (`[project.scripts]`) alongside `python -m pykarambola`. (#189)
+- `.stl` mesh input support and case-insensitive file extension handling in the CLI. (#188)
+- Tag-triggered (`v*`) PyPI release workflow (`.github/workflows/publish.yml`) building sdists and multi-platform wheels via `cibuildwheel` and PyPI Trusted Publishing. (#189)
+
+### Changed
+- Moved `cython>=3.0` into `[build-system].requires` so the Cython acceleration extension (`pykarambola._accel`) compiles automatically from source when a C compiler is available (falling back to pure Python unless `PYKARAMBOLA_REQUIRE_ACCEL=1`); `[accel]` is retained as an empty backwards-compatibility extra. (#189)
+- Expanded CI matrix in `.github/workflows/ci.yml` to Python 3.9–3.13 with `pip install ".[dev,glb,stl]"` and hardened Slack notification JSON escaping. (#189)
+- Vectorized multi-label accumulation across Minkowski functionals and spherical Minkowski metrics via `np.bincount`. (#186)
+
+### Fixed
+- Fixed `_wigner3j` parity selection rule (`m1 == m2 == m3 == 0` with odd `j1 + j2 + j3`) in log-gamma (`math.lgamma`) space, moved the odd-`l` antisymmetry shortcut into `SphericalMinkowskis.wl`, and added zero-area guards. (#186)
+- Fixed `Triangulation.change_pos_of_vertex` geometry recomputation, degenerate/fold angle edge cases, non-finite matrix guards in `calculate_eigensystem`, `check_surface` orientation/manifoldness checks, and Cython `_accel` open-addressing hash-table safety. (#186)
+- Fixed CLI argument and `--reference-centroid` prerequisite validation, `write_sphmink_file` `#name` header alignment, UTF-8 file I/O encoding, and `.glb`/`.stl`/`.obj`/`.off`/`.poly` parser edge cases. (#188)
+
+### Documentation
+- Updated `README.md`, `CONTRIBUTING.md`, `docs/minkowski_tensors.md`, `CITATION.cff` (`v0.7.0`), `CHANGELOG.md`, and example notebooks (`demo.ipynb`, `minkowski_additivity.ipynb`) for CLI usage, `.stl` support, automatic Cython builds, `w104_eigvals`, ascending-magnitude eigensystem sorting, Wigner 3j selection rules, and `center` defaults. (#190)
+
+---
+
 ## [0.7.0] - 2026-10-19
 
 ### Added
@@ -152,7 +174,9 @@ Initial Python port of [karambola](https://github.com/morphometry/karambola).
 
 ---
 
-[Unreleased]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/Ishihara-SynthMorph/pykarambola/compare/v0.5.0...v0.5.1

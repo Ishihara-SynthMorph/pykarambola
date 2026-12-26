@@ -47,9 +47,9 @@ def calculate_eigensystem(w_matrix_results):
         for kw in w_labeled.keywords:
             eigsys.append_keyword(kw)
 
-        # Check for NaN in matrix
+        # Check for NaN or Inf in matrix
         mat = w_labeled.result.to_numpy()
-        calc_eigsys = not np.any(np.isnan(mat))
+        calc_eigsys = bool(np.all(np.isfinite(mat)))
 
         if calc_eigsys:
             # Use numpy's eigh for symmetric matrices

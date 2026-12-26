@@ -44,7 +44,7 @@ def parse_glb_file(filepath, with_labels=False):
 
     meshes = []
     if isinstance(data, trimesh.Scene):
-        for name, geom in data.geometry.items():
+        for geom in data.dump(concatenate=False):
             if isinstance(geom, trimesh.Trimesh):
                 meshes.append(geom)
     elif isinstance(data, trimesh.Trimesh):

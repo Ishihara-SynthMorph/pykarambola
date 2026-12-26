@@ -257,6 +257,10 @@ w_{104} = \frac{1}{3}\sum_f A_f\, \mathbf{t}_f \mathbf{t}_f^\top, \qquad
 \mathbf{t}_f = \bigl[n_x^2,\; n_y^2,\; n_z^2,\; \sqrt{2}\,n_yn_z,\; \sqrt{2}\,n_xn_z,\; \sqrt{2}\,n_xn_y\bigr]^\top
 $$
 
+Under `compute='all'`, pykarambola also returns `w104_eigvals`: the 6 eigenvalues of
+the symmetric $6\times6$ Voigt matrix `w104` (comparable to C++ karambola's
+`w104_eigval` output).
+
 ### msm_ql, msm_wl — Minkowski Structure Metrics
 
 The Minkowski Structure Metrics (MSM) are rotationally invariant scalars that quantify
@@ -354,12 +358,11 @@ Every term in $\tilde{w}_\ell$ therefore cancels exactly with its column-swapped
 
 $$w_\ell = 0 \quad \text{exactly for all odd } \ell$$
 
-The internal `_wigner3j` helper uses a `J % 2 != 0` early-return as a performance shortcut;
-this shortcut gives the correct result for `msm_wl` (where the full sum cancels by the
-antisymmetry argument above) but is **not** a general Wigner 3j selection rule and returns
-incorrect values for callers with odd $j_1+j_2+j_3$ outside this context — see
-[#137](https://github.com/Ishihara-SynthMorph/pykarambola/issues/137) for the known
-limitation. The C++ karambola accumulates small spurious residuals for odd $\ell$ due to
+The internal `_wigner3j` helper implements the exact general selection rule
+(returning `0.0` only when $m_1 = m_2 = m_3 = 0$ and $j_1 + j_2 + j_3$ is odd) and
+evaluates the Racah formula in log-gamma space, while `SphericalMinkowskis.wl`
+short-circuits odd $\ell$ directly using the column-exchange antisymmetry property above.
+The C++ karambola accumulates small spurious residuals for odd $\ell$ due to
 floating-point rounding in its separate code path.
 
 **Connection to Cartesian moment tensors.**
@@ -378,14 +381,28 @@ $$
 
 ---
 
+## Eigensystems
+
+For every rank-2 tensor $W$ (`w020`, `w120`, `w220`, `w320`, `w102`, `w202`), under
+`compute='standard'` (and `compute='all'`) when `compute_eigensystems=True` (the
+default), pykarambola computes:
+
+| Key suffix | Definition | Interpretation |
+|---|---|---|
+| `{name}_eigvals` | Eigenvalues of $W$ sorted by **ascending magnitude** $\lvert\lambda_1\rvert \le \lvert\lambda_2\rvert \le \lvert\lambda_3\rvert$ (NOT signed $\lambda_1 \le \lambda_2 \le \lambda_3$) | Principal magnitudes (matching C++ karambola) |
+| `{name}_eigvecs` | Eigenvectors (columns) of $W$, corresponding to `{name}_eigvals` | Principal axes |
+
+Under `compute='all'`, pykarambola also returns `w104_eigvals`: the 6 eigenvalues of
+the symmetric $6\times6$ Voigt matrix `w104`.
+
+---
+
 ## Derived scalars (`compute='all'`)
 
-For every rank-2 tensor $W$ above, pykarambola additionally computes:
+For every rank-2 tensor $W$ above, `compute='all'` additionally computes:
 
 | Key suffix | Formula | Interpretation |
 |---|---|---|
-| `{name}_eigvals` | Eigenvalues $\lambda_1 \le \lambda_2 \le \lambda_3$ of $W$ | Principal magnitudes |
-| `{name}_eigvecs` | Eigenvectors (columns) of $W$ | Principal axes |
 | `{name}_beta` | $\lvert\lambda_1\rvert / \lvert\lambda_3\rvert$ | Anisotropy index: $0$ = maximally anisotropic, $1$ = isotropic |
 | `{name}_trace` | $\text{Tr}(W) = \lambda_1 + \lambda_2 + \lambda_3$ | Additive under disjoint union (with shared reference frame `center=None`) |
 | `{name}_trace_ratio` | $\text{Tr}(W) /$ scalar counterpart | e.g. $\text{Tr}(w_{020})/w_{000}$; defined only for the $W_\nu^{2,0}$ family |

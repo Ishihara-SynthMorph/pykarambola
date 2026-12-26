@@ -6,7 +6,7 @@
 Parser for .poly file format (Geomview polyhedron format).
 """
 
-import re
+import math
 from .triangulation import Triangulation, LABEL_UNASSIGNED
 
 
@@ -20,8 +20,11 @@ def _label_from_alpha_value(props):
                 raise ValueError(f"Malformed color attribute: {prop}")
             alpha_str = prop[idx + 1:].strip()
             # Remove trailing ')'
-            alpha_str = alpha_str.rstrip(")")
-            return int(alpha_str)
+            alpha_str = alpha_str.rstrip(")").strip()
+            val = float(alpha_str)
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite alpha value in color attribute: {prop}")
+            return int(round(val))
     raise ValueError("No color attribute found for label extraction")
 
 
@@ -48,7 +51,7 @@ def parse_poly_file(filepath, with_labels=False):
     """
     tri = Triangulation()
 
-    with open(filepath, "r") as f:
+    with open(filepath, "r", encoding="utf-8") as f:
         content = f.read()
 
     # Normalize line endings
@@ -68,6 +71,8 @@ def parse_poly_file(filepath, with_labels=False):
 
     # Expect "POINTS"
     skip_blank_and_comments()
+    if line_idx >= len(lines):
+        raise ValueError("Empty .poly file: expected POINTS section")
     if lines[line_idx].strip() != "POINTS":
         raise ValueError(f"Expected POINTS, got {lines[line_idx].strip()}")
     line_idx += 1
@@ -105,6 +110,8 @@ def parse_poly_file(filepath, with_labels=False):
 
     # Expect "POLYS"
     skip_blank_and_comments()
+    if line_idx >= len(lines):
+        raise ValueError("Unexpected end of .poly file: expected POLYS section")
     if lines[line_idx].strip() != "POLYS":
         raise ValueError(f"Expected POLYS, got {lines[line_idx].strip()}")
     line_idx += 1
