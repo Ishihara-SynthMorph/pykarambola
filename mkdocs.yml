@@ -12,6 +12,8 @@ exclude_docs: |
   hooks.py
   requirements.txt
   __pycache__/
+  *.tex
+  *.bib
 
 theme:
   name: material
@@ -84,7 +86,9 @@ extra_javascript:
 nav:
   - Home: index.md
   - Getting Started: getting-started.md
-  - Math Reference: minkowski_tensors.md
+  - Math Reference:
+      - Minkowski Tensors: minkowski_tensors.md
+      - MT vs. Spherical Harmonics: mt_vs_sh.md
   - Examples:
       - Mesh API Tour: examples/demo.ipynb
       - Segmentation Workflow: examples/segmentation_workflow.ipynb
@@ -93,6 +97,7 @@ nav:
       - Parallel Processing: examples/parallel_processing.ipynb
   - API Reference:
       - High-Level API: api/index.md
+      - Rotational Invariants: api/invariants.md
       - File I/O: api/io.md
       - Core & Low-Level: api/low_level.md
       - CLI: api/cli.md

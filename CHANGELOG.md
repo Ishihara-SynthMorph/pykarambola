@@ -15,7 +15,7 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
   - `decompose_all(tensors_dict)` decomposes tensors into irreducible representations (trace/traceless split for rank-2)
   - `filter_by_degree(invs, degree)` selects invariants of one or more polynomial degrees (1, 2, or 3) across all symmetry groups
   - Symmetry groups: `O3` (true scalars), `SO3` (adds pseudo-scalars), `SO2` (z-rotation), and `O2` (z-rotation + xy-plane reflections, omitting 2D pseudo-scalars `wed1_`/`wed2_`/`tp_im_`)
-  - Linearly dependent scalars are deduplicated automatically (e.g. `Tr(w102)/3 = w100`); eigensystem keys (`*_eigvals`/`*_eigvecs`) are dropped with a warning, since they are not spherical tensors
+  - Linearly dependent scalars are deduplicated automatically (e.g. `Tr(w102) = w100`, so `Tr(w102)/3 = w100/3`); non-tensor keys (`*_eigvals`/`*_eigvecs`, `msm_ql`/`msm_wl`) are dropped with a warning, and key collisions raise `ValueError`
 
 ---
 

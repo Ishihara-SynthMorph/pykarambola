@@ -40,9 +40,8 @@ matters for what follows:
   (Brechbühler-style, CALD, heat-equation-based), then expand each Cartesian
   coordinate as a separate scalar field on the sphere:
   $x(\theta,\phi) = \sum_{l,m} a^x_{l,m} Y_l^m$, and similarly for $y$ and $z$.
-  Reportedly used in SPHARM-PDM and SPHARM-MAT, but this has not been verified
-  against either package's source in writing this note and should be checked
-  before being cited.
+  Used in SPHARM-PDM (Styner et al. 2006, based on Brechbühler et al. 1995) and
+  SPHARM-MAT (Shen et al. 2009, using CALD parametrization).
   Requires genus zero and a single connected component but tolerates
   non-star-shaped (e.g.\ invaginated) genus-zero surfaces.
 
@@ -241,6 +240,11 @@ Description of continuous isometry covariant valuations on convex sets.
 *Geometriae Dedicata* 74(3), 241-248.
 doi:[10.1023/A:1005035232264](https://doi.org/10.1023/A:1005035232264)
 
+Brechbühler, C., Gerig, G., & Kübler, O. (1995).
+Parametrization of Closed Surfaces for 3-D Shape Description.
+*Computer Vision and Image Understanding* 61(2), 154-170.
+doi:[10.1006/cviu.1995.1013](https://doi.org/10.1006/cviu.1995.1013)
+
 Federer, H. (1959).
 Curvature measures.
 *Transactions of the American Mathematical Society* 93(3), 418-491.
@@ -260,3 +264,13 @@ Schneider, R. (2013).
 *Convex Bodies: The Brunn-Minkowski Theory* (2nd expanded ed.).
 Cambridge University Press.
 doi:[10.1017/CBO9781139003858](https://doi.org/10.1017/CBO9781139003858)
+
+Shen, L., Farid, H., & McPeek, M. A. (2009).
+Modeling Three-Dimensional Morphological Structures Using Spherical Harmonics.
+*Evolution* 63(4), 1003-1016.
+doi:[10.1111/j.1558-5646.2008.00557.x](https://doi.org/10.1111/j.1558-5646.2008.00557.x)
+
+Styner, M., Oguz, I., Xu, S., Brechbühler, C., Pantazis, D., Levitt, J. J., Shenton, M. E., & Gerig, G. (2006).
+Framework for the Statistical Shape Analysis of Brain Structures using SPHARM-PDM.
+*The Insight Journal*.
+doi:[10.54294/owxzil](https://doi.org/10.54294/owxzil)

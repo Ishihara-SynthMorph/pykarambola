@@ -48,8 +48,8 @@ def unit_cube_tensors():
     """Minkowski tensors for a unit cube (approximate values for testing)."""
     return {
         'w000': 1.0,  # Volume
-        'w100': 0.5,  # Surface area / 6
-        'w200': 1.0 / 3.0,  # Mean curvature integral
+        'w100': 2.0,  # Surface area / 3 (unit cube area = 6)
+        'w200': np.pi,  # Mean curvature integral / 3 (unit cube = 3π/3)
         'w300': 1.0,  # Euler characteristic
         'w010': np.array([0.5, 0.5, 0.5]),  # Centroid * volume
         'w110': np.array([0.5, 0.5, 0.5]),
@@ -59,8 +59,8 @@ def unit_cube_tensors():
         'w120': np.eye(3) * 0.1,
         'w220': np.eye(3) * 0.1,
         'w320': np.eye(3) * 0.1,
-        'w102': np.eye(3) * 0.5,  # Tr(w102)/3 = w100
-        'w202': np.eye(3) * (1.0 / 3.0),  # Tr(w202)/3 = w200
+        'w102': np.eye(3) * (2.0 / 3.0),  # Tr(w102) = w100, so Tr(w102)/3 = w100/3
+        'w202': np.eye(3) * (np.pi / 3.0),  # Tr(w202) = w200, so Tr(w202)/3 = w200/3
     }
 
 
@@ -346,7 +346,7 @@ class TestDegree1Scalars:
         """When w100 and w102 both present, w102 trace is removed."""
         tensors = {
             'w100': 0.5,
-            'w102': np.eye(3) * 0.5,  # Tr/3 = 0.5 = w100
+            'w102': np.eye(3) * (0.5 / 3.0),  # Tr(w102) = w100, so Tr/3 = w100/3
         }
         decomposed = decompose_all(tensors)
         scalars = _degree1_scalars(decomposed, deduplicate=True)
@@ -357,7 +357,7 @@ class TestDegree1Scalars:
         """When w200 and w202 both present, w202 trace is removed."""
         tensors = {
             'w200': 1.0 / 3.0,
-            'w202': np.eye(3) * (1.0 / 3.0),
+            'w202': np.eye(3) * (1.0 / 9.0),  # Tr(w202) = w200, so Tr/3 = w200/3
         }
         decomposed = decompose_all(tensors)
         scalars = _degree1_scalars(decomposed, deduplicate=True)
@@ -377,7 +377,7 @@ class TestDegree1Scalars:
         """With deduplicate=False, all scalars are kept."""
         tensors = {
             'w100': 0.5,
-            'w102': np.eye(3) * 0.5,
+            'w102': np.eye(3) * (0.5 / 3.0),
         }
         decomposed = decompose_all(tensors)
         scalars = _degree1_scalars(decomposed, deduplicate=False)
@@ -385,14 +385,14 @@ class TestDegree1Scalars:
         assert 'w102' in scalars
 
     def test_linear_dependency_identity(self, unit_cube_tensors):
-        """Verify Tr(w102)/3 ≈ w100 and Tr(w202)/3 ≈ w200."""
+        """Verify Tr(w102)/3 ≈ w100/3 and Tr(w202)/3 ≈ w200/3 (i.e. Tr(w102) ≈ w100, Tr(w202) ≈ w200)."""
         decomposed = decompose_all(unit_cube_tensors)
         w100 = decomposed[('w100', '0e')]
         w102_trace = decomposed[('w102', '0e')]
         w200 = decomposed[('w200', '0e')]
         w202_trace = decomposed[('w202', '0e')]
-        assert np.isclose(w102_trace, w100, atol=1e-10)
-        assert np.isclose(w202_trace, w200, atol=1e-10)
+        assert np.isclose(w102_trace, w100 / 3.0, atol=1e-10)
+        assert np.isclose(w202_trace, w200 / 3.0, atol=1e-10)
 
 
 # =============================================================================
@@ -1413,8 +1413,8 @@ class TestSO2Invariants:
         assert scalars['M_zz'] == pytest.approx(3.0)  # M[2,2]
 
     def test_so2_degree1_dedup_trace(self):
-        """Tr(w102)/3 should be removed when w100 is present."""
-        dec = _decompose_so2({'w100': 0.5, 'w102': np.diag([0.5, 0.5, 0.5])})
+        """Tr(w102)/3 (= w100/3) should be removed when w100 is present."""
+        dec = _decompose_so2({'w100': 0.5, 'w102': np.diag([0.5 / 3.0, 0.5 / 3.0, 0.5 / 3.0])})
         scalars = _so2_degree1_scalars(dec, deduplicate=True)
         assert 'w100' in scalars
         assert 'w102' not in scalars   # deduped
@@ -1422,7 +1422,7 @@ class TestSO2Invariants:
 
     def test_so2_degree1_dedup_disabled(self):
         """With deduplicate=False both trace and base scalar appear."""
-        dec = _decompose_so2({'w100': 0.5, 'w102': np.diag([0.5, 0.5, 0.5])})
+        dec = _decompose_so2({'w100': 0.5, 'w102': np.diag([0.5 / 3.0, 0.5 / 3.0, 0.5 / 3.0])})
         scalars = _so2_degree1_scalars(dec, deduplicate=False)
         assert 'w100' in scalars
         assert 'w102' in scalars
@@ -1935,11 +1935,16 @@ class TestSO3InvariantsMeshIntegration:
         assert 'w202' not in inv
 
     def test_dedup_disabled_restores_both_scalars(self, box_tensors):
-        """With deduplicate_scalars=False, w102 and w202 trace keys are kept."""
+        """With deduplicate_scalars=False, w102 and w202 trace keys are kept
+        and equal w100/3 and w200/3 (since Tr(w102) = w100 and Tr(w202) = w200)."""
+        assert np.trace(box_tensors['w102']) == pytest.approx(box_tensors['w100'])
+        assert np.trace(box_tensors['w202']) == pytest.approx(box_tensors['w200'])
         inv = compute_invariants(box_tensors, symmetry='SO3', max_degree=1,
                                  deduplicate_scalars=False)
         assert 'w102' in inv
         assert 'w202' in inv
+        assert inv['w102'] == pytest.approx(inv['w100'] / 3.0)
+        assert inv['w202'] == pytest.approx(inv['w200'] / 3.0)
 
     # ---- rotation invariance on the actual mesh ----
 

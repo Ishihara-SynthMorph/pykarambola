@@ -36,7 +36,7 @@ from typing import Iterable, Literal
 import numpy as np
 
 
-# Known linear dependencies: Tr(w102)/3 = w100, Tr(w202)/3 = w200
+# Known linear dependencies: Tr(w102) = w100, Tr(w202) = w200 (so Tr/3 = w100/3, w200/3)
 # Only applied when both tensors are present in the input.
 _KNOWN_TRACE_DEPS = {
     'w102': 'w100',
@@ -52,6 +52,13 @@ _KNOWN_TRACE_DEPS = {
 # invariant, so they are dropped on input. See issue #102 / PR #107.
 _NON_TENSOR_SUFFIXES = ('_eigvals', '_eigvecs')
 
+# Exact keys for spherical Minkowski summaries returned by
+# ``minkowski_tensors(..., compute='all')`` or ``compute=[..., 'msm']``.
+# These are pre-computed per-l rotation-invariant arrays, not Cartesian rank
+# 0–2 tensors (with ``msm_max_l=2``, their shape (3,) would otherwise be
+# misread as a rank-1 vector).
+_NON_TENSOR_EXACT_KEYS: frozenset[str] = frozenset({'msm_ql', 'msm_wl'})
+
 # Invariant key prefixes by polynomial degree.
 # Degree-1 keys have no prefix (bare tensor names ± _z / _zz suffixes).
 _DEGREE2_PREFIXES: frozenset[str] = frozenset([
@@ -63,6 +70,32 @@ _DEGREE3_PREFIXES: frozenset[str] = frozenset([
     'qf_', 'tr3_', 'det_', 'cpsc_',   # SO3/O3
     'tp_re_', 'tp_im_',               # SO2/O2
 ])
+_RESERVED_INVARIANT_PREFIXES: frozenset[str] = _DEGREE2_PREFIXES | _DEGREE3_PREFIXES
+
+
+def _checked_set(
+    result: dict[str, float],
+    key: str,
+    value: float,
+    context: str,
+) -> None:
+    """Insert ``key -> value`` into ``result``, raising on duplicate keys."""
+    if key in result:
+        raise ValueError(
+            f"{context} key collision: '{key}' would be written twice. "
+            "Rename tensors to avoid ambiguous delimiter or suffix overlaps."
+        )
+    result[key] = value
+
+
+def _checked_update(
+    dest: dict[str, float],
+    src: dict[str, float],
+    context: str,
+) -> None:
+    """Update ``dest`` with ``src``, raising on any overlapping keys."""
+    for key, value in src.items():
+        _checked_set(dest, key, value, context)
 
 
 def filter_by_degree(
@@ -71,14 +104,17 @@ def filter_by_degree(
 ) -> dict[str, float]:
     """Return only invariants of the given polynomial degree(s).
 
-    Works for any symmetry group output from :func:`compute_invariants`.
+    Works for any symmetry group output from `compute_invariants`.
     Degree-1 keys are identified by exclusion: anything not matching a
-    known degree-2 or degree-3 prefix is considered degree-1.
+    known degree-2 or degree-3 prefix is considered degree-1. Custom
+    degree-1 tensor names must therefore not start with any reserved prefix
+    (``dot_``, ``frob_``, ``dot1_``, ``wed1_``, ``dot2_``, ``wed2_``,
+    ``qf_``, ``tr3_``, ``det_``, ``cpsc_``, ``tp_re_``, ``tp_im_``).
 
     Parameters
     ----------
     invs : dict[str, float]
-        Output of :func:`compute_invariants`.
+        Output of `compute_invariants`.
     degree : int or iterable of int
         Degree(s) to select. Each value must be 1, 2, or 3.
         E.g. ``degree=2``, ``degree=(1, 2)``, or ``degree=[1, 2]``.
@@ -88,27 +124,28 @@ def filter_by_degree(
     dict[str, float]
         Subset of *invs* containing only invariants of the requested degree(s).
     """
-    if isinstance(degree, bool):
+    if isinstance(degree, (bool, np.bool_)):
         raise ValueError(f"degree values must be 1, 2, or 3; got [{degree!r}]")
     if isinstance(degree, (int, np.integer)):
         degrees = {int(degree)}
-    else:
+    elif isinstance(degree, Iterable) and not isinstance(degree, (str, bytes)):
         raw_degrees = list(degree)
         bad_types = [
             d for d in raw_degrees
-            if isinstance(d, bool) or not isinstance(d, (int, np.integer))
+            if isinstance(d, (bool, np.bool_)) or not isinstance(d, (int, np.integer))
         ]
         if bad_types:
             raise ValueError(f"degree values must be 1, 2, or 3; got {bad_types}")
         degrees = {int(d) for d in raw_degrees}
+    else:
+        raise ValueError(f"degree values must be 1, 2, or 3; got [{degree!r}]")
     invalid = degrees - {1, 2, 3}
     if invalid:
         raise ValueError(f"degree values must be 1, 2, or 3; got {sorted(invalid)}")
-    all_prefixed = _DEGREE2_PREFIXES | _DEGREE3_PREFIXES
     result = {}
     if 1 in degrees:
         result.update({k: v for k, v in invs.items()
-                       if not any(k.startswith(p) for p in all_prefixed)})
+                       if not any(k.startswith(p) for p in _RESERVED_INVARIANT_PREFIXES)})
     if 2 in degrees:
         result.update({k: v for k, v in invs.items()
                        if any(k.startswith(p) for p in _DEGREE2_PREFIXES)})
@@ -123,12 +160,13 @@ def _drop_non_tensor_keys(
     *,
     caller: str = "compute_invariants",
 ) -> dict[str, np.ndarray | float]:
-    """Drop derived eigensystem keys that are not spherical tensors.
+    """Drop derived eigensystem and spherical summary keys that are not rank 0–2 tensors.
 
     ``minkowski_tensors`` returns eigenvalue/eigenvector keys by default
-    (``compute_eigensystems=True``). Their shapes ``(3,)`` and ``(3,3)`` would be
-    misread as a rank-1 vector and a rank-2 tensor, producing non-invariant
-    features. They are stripped here with a warning so the natural call pattern
+    (``compute_eigensystems=True``), and ``msm_ql``/``msm_wl`` when ``msm`` is
+    requested. Their shapes ``(3,)`` and ``(3,3)`` would be misread as rank-1
+    vectors or rank-2 tensors, producing non-invariant or bogus features. They
+    are stripped here with a warning so the natural call pattern
     ``compute_invariants(minkowski_tensors(verts, faces))`` still yields correct
     invariants.
     """
@@ -138,30 +176,42 @@ def _drop_non_tensor_keys(
             "If passing multi-label output from minkowski_tensors(..., labels=...), "
             f"call {caller}() on each per-label dict individually."
         )
+    dropped_eig = [name for name in tensors_dict if name.endswith(_NON_TENSOR_SUFFIXES)]
+    dropped_msm = [name for name in tensors_dict if name in _NON_TENSOR_EXACT_KEYS]
     kept = {
         name: tensor
         for name, tensor in tensors_dict.items()
-        if not name.endswith(_NON_TENSOR_SUFFIXES)
+        if not name.endswith(_NON_TENSOR_SUFFIXES) and name not in _NON_TENSOR_EXACT_KEYS
     }
-    dropped = [name for name in tensors_dict if name.endswith(_NON_TENSOR_SUFFIXES)]
-    if dropped:
+    if dropped_eig:
         warnings.warn(
             f"{caller}: ignoring non-tensor eigensystem keys "
-            f"{sorted(dropped)}. These are eigenvalue/eigenvector outputs, not "
+            f"{sorted(dropped_eig)}. These are eigenvalue/eigenvector outputs, not "
             "spherical tensors, and would produce non-invariant features. Pass "
             "compute_eigensystems=False to minkowski_tensors to avoid this warning.",
+            stacklevel=3,
+        )
+    if dropped_msm:
+        warnings.warn(
+            f"{caller}: ignoring spherical Minkowski summary keys "
+            f"{sorted(dropped_msm)}. These are pre-computed per-l rotation-invariant "
+            "arrays, not Cartesian rank 0–2 tensors (e.g. with msm_max_l=2 their "
+            "shape (3,) would otherwise be misread as a rank-1 vector). Pass "
+            "compute='standard' to minkowski_tensors to avoid this warning.",
             stacklevel=3,
         )
     return kept
 
 
-def _infer_rank(tensor) -> int:
+def _infer_rank(tensor, name: str | None = None) -> int:
     """Infer tensor rank from its shape.
 
     Parameters
     ----------
     tensor : scalar, array-like
         A real numeric rank-0 (scalar), rank-1 (3-vector), or rank-2 (3x3 matrix) tensor.
+    name : str or None, optional
+        Tensor key name used to enrich error messages.
 
     Returns
     -------
@@ -191,7 +241,12 @@ def _infer_rank(tensor) -> int:
         return 1
     if arr.shape == (3, 3):
         return 2
-    raise ValueError(f"Unsupported tensor shape: {arr.shape}. Expected scalar, (3,), or (3,3).")
+    if name is None:
+        raise ValueError(f"Unsupported tensor shape: {arr.shape}. Expected scalar, (3,), or (3,3).")
+    raise ValueError(
+        f"Unsupported tensor shape for '{name}': {arr.shape}. "
+        "Expected scalar, (3,), or (3,3) (ranks 0–2 only; pass compute='standard' to minkowski_tensors)."
+    )
 
 
 def _trace_rank2(M: np.ndarray) -> float:
@@ -209,6 +264,25 @@ def _traceless_rank2(M: np.ndarray) -> np.ndarray:
     return M_sym - trace_over_3 * np.eye(3)
 
 
+def _decompose_all_clean(
+    tensors_dict: dict[str, np.ndarray | float],
+) -> dict[tuple[str, str], np.ndarray | float]:
+    """Decompose a pre-filtered dict of tensors into SO(3) irreps."""
+    result = {}
+    for name, tensor in tensors_dict.items():
+        rank = _infer_rank(tensor, name=name)
+        if rank == 0:
+            val = float(tensor) if isinstance(tensor, (int, float)) else float(np.asarray(tensor))
+            result[(name, '0e')] = val
+        elif rank == 1:
+            result[(name, '1e')] = np.asarray(tensor, dtype=float)
+        elif rank == 2:
+            M = np.asarray(tensor, dtype=float)
+            result[(name, '0e')] = _trace_rank2(M)
+            result[(name, '2e')] = _traceless_rank2(M)
+    return result
+
+
 def decompose_all(tensors_dict: dict[str, np.ndarray | float]) -> dict[tuple[str, str], np.ndarray | float]:
     """Decompose tensors into irreducible representations (irreps).
 
@@ -218,9 +292,9 @@ def decompose_all(tensors_dict: dict[str, np.ndarray | float]) -> dict[tuple[str
     - Rank 1 (vector): '1e' (polar vector, l=1 irrep)
     - Rank 2 (matrix): '0e' (trace/3) + '2e' (traceless symmetric part)
 
-    Derived eigensystem keys (``*_eigvals``, ``*_eigvecs``) from
-    ``minkowski_tensors(..., compute_eigensystems=True)`` are dropped with a
-    warning, since they are not spherical tensors.
+    Derived eigensystem keys (``*_eigvals``, ``*_eigvecs``) and spherical
+    Minkowski summary keys (``msm_ql``, ``msm_wl``) from ``minkowski_tensors``
+    are dropped with a warning, since they are not Cartesian rank 0–2 tensors.
 
     Parameters
     ----------
@@ -249,19 +323,7 @@ def decompose_all(tensors_dict: dict[str, np.ndarray | float]) -> dict[tuple[str
            [0., 0., 0.]])
     """
     tensors_dict = _drop_non_tensor_keys(tensors_dict, caller="decompose_all")
-    result = {}
-    for name, tensor in tensors_dict.items():
-        rank = _infer_rank(tensor)
-        if rank == 0:
-            val = float(tensor) if isinstance(tensor, (int, float)) else float(np.asarray(tensor))
-            result[(name, '0e')] = val
-        elif rank == 1:
-            result[(name, '1e')] = np.asarray(tensor, dtype=float)
-        elif rank == 2:
-            M = np.asarray(tensor, dtype=float)
-            result[(name, '0e')] = _trace_rank2(M)
-            result[(name, '2e')] = _traceless_rank2(M)
-    return result
+    return _decompose_all_clean(tensors_dict)
 
 
 def _collect_by_irrep(decomposed: dict[tuple[str, str], np.ndarray | float], irrep: str) -> list[tuple[str, np.ndarray | float]]:
@@ -282,7 +344,7 @@ def _degree1_scalars(
         Output from decompose_all().
     deduplicate : bool
         If True, remove scalars that are linearly dependent on others
-        (e.g., Tr(w102)/3 when w100 is also present).
+        (e.g., Tr(w102)/3 = w100/3 when w100 is also present).
 
     Returns
     -------
@@ -317,7 +379,7 @@ def _vector_dot_products(decomposed: dict[tuple[str, str], np.ndarray | float]) 
     for i, (name_i, vi) in enumerate(vectors):
         for name_j, vj in vectors[i:]:
             label = f"dot_{name_i}_{name_j}"
-            result[label] = float(np.dot(vi, vj))
+            _checked_set(result, label, float(np.dot(vi, vj)), "Vector dot product")
     return result
 
 
@@ -331,7 +393,7 @@ def _frobenius_inner_products(decomposed: dict[tuple[str, str], np.ndarray | flo
     for i, (name_i, Ti) in enumerate(matrices):
         for name_j, Tj in matrices[i:]:
             label = f"frob_{name_i}_{name_j}"
-            result[label] = float(np.einsum('ij,ij->', Ti, Tj))
+            _checked_set(result, label, float(np.einsum('ij,ij->', Ti, Tj)), "Frobenius product")
     return result
 
 
@@ -347,7 +409,7 @@ def _quadratic_forms(decomposed: dict[tuple[str, str], np.ndarray | float]) -> d
         for i, (name_i, vi) in enumerate(vectors):
             for name_j, vj in vectors[i:]:
                 label = f"qf_{name_i}_{name_T}_{name_j}"
-                result[label] = float(np.einsum('i,ij,j->', vi, T, vj))
+                _checked_set(result, label, float(np.einsum('i,ij,j->', vi, T, vj)), "Quadratic form")
     return result
 
 
@@ -368,7 +430,7 @@ def _triple_traces(decomposed: dict[tuple[str, str], np.ndarray | float]) -> dic
         name_i, name_j, name_k = names[combo[0]], names[combo[1]], names[combo[2]]
         Ti, Tj, Tk = mat_dict[name_i], mat_dict[name_j], mat_dict[name_k]
         label = f"tr3_{name_i}_{name_j}_{name_k}"
-        result[label] = float(np.einsum('ij,jk,ki->', Ti, Tj, Tk))
+        _checked_set(result, label, float(np.einsum('ij,jk,ki->', Ti, Tj, Tk)), "Triple trace")
     return result
 
 
@@ -385,7 +447,7 @@ def _triple_vector_dets(decomposed: dict[tuple[str, str], np.ndarray | float]) -
     for (name_i, vi), (name_j, vj), (name_k, vk) in combinations(vectors, 3):
         label = f"det_{name_i}_{name_j}_{name_k}"
         mat = np.column_stack([vi, vj, vk])
-        result[label] = float(np.linalg.det(mat))
+        _checked_set(result, label, float(np.linalg.det(mat)), "Triple determinant")
     return result
 
 
@@ -414,7 +476,7 @@ def _commutator_pseudoscalars(decomposed: dict[tuple[str, str], np.ndarray | flo
 
         for name_k, vk in vectors:
             label = f"cpsc_{name_a}_{name_b}_{name_k}"
-            result[label] = float(np.dot(axial, vk))
+            _checked_set(result, label, float(np.dot(axial, vk)), "Commutator pseudo-scalar")
 
     return result
 
@@ -433,7 +495,7 @@ def _decompose_so2(tensors_dict: dict[str, np.ndarray | float]) -> dict[tuple[st
     """
     result = {}
     for name, tensor in tensors_dict.items():
-        rank = _infer_rank(tensor)
+        rank = _infer_rank(tensor, name=name)
         if rank == 0:
             val = float(tensor) if isinstance(tensor, (int, float)) else float(np.asarray(tensor))
             result[(name, 'sc')] = val
@@ -473,8 +535,8 @@ def _so2_degree1_scalars(
         if key in result:
             raise ValueError(
                 f"SO(2) degree-1 key collision: '{key}' would be written twice. "
-                "Rename tensors so that no rank-0 name ends with '_z' or '_zz' "
-                "when a rank-1 or rank-2 tensor shares the prefix."
+                "Rename tensors so that no tensor name collides with another tensor's "
+                "'_z' or '_zz' suffix."
             )
         result[key] = val
 
@@ -548,11 +610,21 @@ def _so2_doublet_inner_products(
     def _emit(doublets, dot_prefix, wedge_prefix):
         for i, (ci, di) in enumerate(doublets):
             for cj, dj in doublets[i:]:
-                result[f"{dot_prefix}_{ci}_{cj}"] = float(np.dot(di, dj))
+                _checked_set(
+                    result,
+                    f"{dot_prefix}_{ci}_{cj}",
+                    float(np.dot(di, dj)),
+                    "SO(2)/O(2) doublet dot product",
+                )
         if include_pseudoscalars:
             for i, (ci, di) in enumerate(doublets):
                 for cj, dj in doublets[i + 1:]:
-                    result[f"{wedge_prefix}_{ci}_{cj}"] = float(di[0] * dj[1] - di[1] * dj[0])
+                    _checked_set(
+                        result,
+                        f"{wedge_prefix}_{ci}_{cj}",
+                        float(di[0] * dj[1] - di[1] * dj[0]),
+                        "SO(2) doublet wedge product",
+                    )
 
     # |m|=1 doublets: both 'xy' (rank-1) and 'xz' (rank-2)
     m1_doublets = sorted(
@@ -601,10 +673,20 @@ def _so2_triple_products(
             im_ab = a[0] * b[1] + a[1] * b[0]  # Im(a*b)
             for cc, c in m2_doublets:
                 re_val = re_ab * c[0] + im_ab * c[1]   # Re[conj(c) * (a*b)]
-                result[f"tp_re_{ca}_{cb}_{cc}"] = float(re_val)
+                _checked_set(
+                    result,
+                    f"tp_re_{ca}_{cb}_{cc}",
+                    float(re_val),
+                    "SO(2)/O(2) triple product",
+                )
                 if include_pseudoscalars:
                     im_val = im_ab * c[0] - re_ab * c[1]   # Im[conj(c) * (a*b)]
-                    result[f"tp_im_{ca}_{cb}_{cc}"] = float(im_val)
+                    _checked_set(
+                        result,
+                        f"tp_im_{ca}_{cb}_{cc}",
+                        float(im_val),
+                        "SO(2) triple product",
+                    )
 
     return result
 
@@ -624,10 +706,10 @@ def compute_invariants(
 
     The output is intended as a generating set of features, not a proven
     minimal basis. Apart from the two trace identities removed when
-    ``deduplicate_scalars=True`` (Tr(w102)/3 = w100, Tr(w202)/3 = w200),
-    linear dependencies among higher-degree terms (e.g. Cayley-Hamilton
-    relations among triple traces) are not eliminated, and completeness has
-    not been formally verified.
+    ``deduplicate_scalars=True`` (Tr(w102) = w100 so Tr(w102)/3 = w100/3;
+    Tr(w202) = w200 so Tr(w202)/3 = w200/3), linear dependencies among
+    higher-degree terms (e.g. Cayley-Hamilton relations among triple traces)
+    are not eliminated, and completeness has not been formally verified.
 
     Parameters
     ----------
@@ -659,8 +741,8 @@ def compute_invariants(
 
     deduplicate_scalars : bool, default=True
         If True, remove degree-1 scalars that are linearly dependent on others.
-        Specifically, Tr(w102)/3 is removed when w100 is present, and
-        Tr(w202)/3 is removed when w200 is present.
+        Specifically, Tr(w102)/3 (= w100/3) is removed when w100 is present, and
+        Tr(w202)/3 (= w200/3) is removed when w200 is present.
         For symmetry='SO2'/'O2', this applies only to the trace key, never to the
         `{name}_zz` key.
 
@@ -672,11 +754,24 @@ def compute_invariants(
 
     Notes
     -----
-    Eigensystem keys: ``minkowski_tensors`` returns ``{name}_eigvals`` (shape
-    (3,)) and ``{name}_eigvecs`` (shape (3,3)) keys by default. These are not
-    spherical tensors and are dropped on input with a warning, so passing the
-    full ``minkowski_tensors(...)`` output is safe. Use
-    ``compute_eigensystems=False`` to silence the warning.
+    Expected ``minkowski_tensors`` preset: Pass ``compute='standard'`` (ranks
+    0–2 only). Derived eigensystem keys (``{name}_eigvals`` of shape ``(3,)``
+    and ``{name}_eigvecs`` of shape ``(3, 3)``) and spherical Minkowski summary
+    keys (``msm_ql``, ``msm_wl``) are not Cartesian rank 0–2 tensors and are
+    dropped on input with a warning, so passing the full
+    ``minkowski_tensors(..., compute='standard')`` output is safe (use
+    ``compute_eigensystems=False`` to silence the warning). Higher-rank tensors
+    from ``compute='all'`` (``w103``, ``w104``) raise ``ValueError``. Derived
+    scalar keys requested via a custom ``compute=[...]`` list (``*_beta``,
+    ``*_trace``, ``*_trace_ratio``) are treated as rank-0 degree-1 scalars
+    (note that ``*_trace`` duplicates the corresponding rank-2 trace feature).
+
+    Reserved prefixes and naming collisions: Custom tensor names should not
+    start with any reserved invariant prefix (``dot_``, ``frob_``, ``dot1_``,
+    ``wed1_``, ``dot2_``, ``wed2_``, ``qf_``, ``tr3_``, ``det_``, ``cpsc_``,
+    ``tp_re_``, ``tp_im_``), or `filter_by_degree` will misclassify their
+    degree-1 keys. A warning is emitted when such names are detected, and any
+    key collision across tensors or degrees raises ``ValueError``.
 
     Translation invariance and centroid choice: Many Minkowski tensors depend
     on the choice of origin/centroid. The invariants computed here will change
@@ -738,50 +833,67 @@ def compute_invariants(
     if not tensors_dict:
         return {}
 
-    # Drop derived eigensystem keys (eigvals/eigvecs) that are not spherical
-    # tensors; otherwise their (3,) / (3,3) shapes would be misread as a vector /
-    # rank-2 tensor and silently produce non-invariant features.
+    # Drop derived eigensystem keys (eigvals/eigvecs) and spherical summary
+    # keys (msm_ql/msm_wl) that are not Cartesian rank 0–2 tensors; otherwise
+    # their (3,) / (3,3) shapes would be misread as a vector / rank-2 tensor
+    # and silently produce non-invariant or bogus features.
     tensors_dict = _drop_non_tensor_keys(tensors_dict, caller="compute_invariants")
     if not tensors_dict:
         return {}
+
+    conflicting = sorted(
+        name for name in tensors_dict
+        if any(name.startswith(p) for p in _RESERVED_INVARIANT_PREFIXES)
+    )
+    if conflicting:
+        warnings.warn(
+            f"compute_invariants: tensor name(s) {conflicting} start with a "
+            "reserved invariant prefix; filter_by_degree() will misclassify "
+            "their degree-1 keys.",
+            stacklevel=2,
+        )
 
     # SO(2) / O(2): independent decomposition and invariant pipeline
     if symmetry in ('SO2', 'O2'):
         include_ps = (symmetry == 'SO2')
         so2_dec = _decompose_so2(tensors_dict)
-        result = {}
-        result.update(_so2_degree1_scalars(so2_dec, deduplicate=deduplicate_scalars))
+        result: dict[str, float] = {}
+        _checked_update(result, _so2_degree1_scalars(so2_dec, deduplicate=deduplicate_scalars), f"{symmetry} invariant")
         if max_degree >= 2:
-            result.update(
-                _so2_doublet_inner_products(so2_dec, include_pseudoscalars=include_ps)
+            _checked_update(
+                result,
+                _so2_doublet_inner_products(so2_dec, include_pseudoscalars=include_ps),
+                f"{symmetry} invariant",
             )
         if max_degree >= 3:
-            result.update(
-                _so2_triple_products(so2_dec, include_pseudoscalars=include_ps)
+            _checked_update(
+                result,
+                _so2_triple_products(so2_dec, include_pseudoscalars=include_ps),
+                f"{symmetry} invariant",
             )
         return result
 
     # Decompose all tensors into SO(3) irreps
-    decomposed = decompose_all(tensors_dict)
+    decomposed = _decompose_all_clean(tensors_dict)
 
     result = {}
 
     # Degree 1: scalars
-    result.update(_degree1_scalars(decomposed, deduplicate=deduplicate_scalars))
+    _checked_update(result, _degree1_scalars(decomposed, deduplicate=deduplicate_scalars), f"{symmetry} invariant")
 
     if max_degree >= 2:
         # Degree 2: bilinear invariants
-        result.update(_vector_dot_products(decomposed))
-        result.update(_frobenius_inner_products(decomposed))
+        _checked_update(result, _vector_dot_products(decomposed), f"{symmetry} invariant")
+        _checked_update(result, _frobenius_inner_products(decomposed), f"{symmetry} invariant")
 
     if max_degree >= 3:
         # Degree 3 O(3) invariants (true scalars)
-        result.update(_quadratic_forms(decomposed))
-        result.update(_triple_traces(decomposed))
+        _checked_update(result, _quadratic_forms(decomposed), f"{symmetry} invariant")
+        _checked_update(result, _triple_traces(decomposed), f"{symmetry} invariant")
 
         # Degree 3 SO(3)-only pseudo-scalars
         if symmetry == 'SO3':
-            result.update(_triple_vector_dets(decomposed))
-            result.update(_commutator_pseudoscalars(decomposed))
+            _checked_update(result, _triple_vector_dets(decomposed), f"{symmetry} invariant")
+            _checked_update(result, _commutator_pseudoscalars(decomposed), f"{symmetry} invariant")
 
     return result
