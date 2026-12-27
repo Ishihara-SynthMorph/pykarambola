@@ -18,8 +18,8 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
   binary mask first. Supports `interior='above' | 'below'`, `autolabel`,
   exterior `pad` / `pad_value`, `return_count`, and `return_meshes`. (#143)
 - `examples/scalar_field_demo.ipynb` demonstrating `minkowski_tensors_from_scalar_field()`
-  on a low-resolution binary sphere smoothed into a continuous scalar field via `PyMCubes`
-  and compared against analytical sphere Minkowski scalars. (#179)
+  on a low-resolution binary sphere compared against a Gaussian-filtered scalar field
+  (`skimage.filters.gaussian`) and a continuous SDF against analytical sphere values. (#179)
 
 ### Performance
 - Per-component mesh extraction in `minkowski_tensors`
