@@ -1646,6 +1646,29 @@ class TestScalarField:
                 fn(*args, center='bogus', **kw)
             with pytest.raises(ValueError, match=r'center must be a \(3,\) array'):
                 fn(*args, center=(1.0, 2.0), **kw)
+            with pytest.raises(ValueError, match='finite'):
+                fn(*args, center=(float('nan'), 0.0, 0.0), **kw)
+            with pytest.raises(ValueError, match='finite'):
+                fn(*args, center=(float('inf'), 0.0, 0.0), **kw)
+            with pytest.raises(ValueError, match='real-valued'):
+                fn(*args, center=(1.0 + 1j, 0.0, 0.0), **kw)
+
+    def test_large_level_auto_pad_remains_strictly_exterior(self):
+        """Auto-padding fallback stays strictly exterior even when |level| >= 2**53."""
+        import warnings
+
+        for interior, fill_val, lvl in [
+            ('above', 1e17, 1e17 - 1e10),
+            ('below', -1e17, -1e17 + 1e10),
+        ]:
+            vol = np.full((4, 4, 4), fill_val, dtype=np.float64)
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter('always')
+                res = minkowski_tensors_from_scalar_field(
+                    vol, level=lvl, interior=interior, pad=True,
+                )
+            assert [x for x in w if issubclass(x.category, (UserWarning, RuntimeWarning))] == []
+            assert np.isfinite(res['w000']) and res['w000'] > 0
 
     def test_many_components_autolabel_return_meshes(self):
         """Issue #180: multi-component mesh splitting produces compact, valid per-component meshes."""

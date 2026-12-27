@@ -245,10 +245,19 @@ def _validate_center(center, allow_centroid_voxel=False):
             f"Unknown center mode: {center!r}. "
             f"Valid modes: {valid}, a (3,) coordinate array, or None."
         )
-    center_arr = np.asarray(center, dtype=np.float64)
+    center_raw = np.asarray(center)
+    if np.iscomplexobj(center_raw):
+        raise ValueError(
+            f"center must be real-valued, got complex dtype {center_raw.dtype}"
+        )
+    center_arr = np.asarray(center_raw, dtype=np.float64)
     if center_arr.shape != (3,):
         raise ValueError(
             f"center must be a (3,) array, got shape {center_arr.shape}"
+        )
+    if not np.all(np.isfinite(center_arr)):
+        raise ValueError(
+            f"center must contain only finite values, got {center_arr.tolist()}"
         )
 
 
@@ -1305,11 +1314,6 @@ def minkowski_tensors_from_scalar_field(
         raise ValueError(
             f"interior must be 'above' or 'below', got {interior!r}"
         )
-    if isinstance(center, str) and center == 'centroid_voxel':
-        raise ValueError(
-            "'centroid_voxel' is not supported for scalar fields; "
-            "use 'centroid_mesh', 'reference_centroid', a (3,) coordinate array, or None."
-        )
     _resolve_wanted_functionals(compute, compute_eigensystems, msm_max_l)
     _validate_center(center, allow_centroid_voxel=False)
 
@@ -1381,9 +1385,11 @@ def minkowski_tensors_from_scalar_field(
                     or (interior == 'below' and pad_val < level)
                 )
         elif interior == 'above':
-            pad_val = raw_min if raw_min < level else level - 1.0
+            pad_step = max(1.0, abs(level) * 1e-6)
+            pad_val = raw_min if raw_min < level else level - pad_step
         else:
-            pad_val = raw_max if raw_max > level else level + 1.0
+            pad_step = max(1.0, abs(level) * 1e-6)
+            pad_val = raw_max if raw_max > level else level + pad_step
 
     # Derive padded bounds in O(1) and check crossing in canonical (interior > work_level) coords
     padded_min = min(raw_min, pad_val) if pad else raw_min
