@@ -10,12 +10,44 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `minkowski_tensors_from_scalar_field(field, level, ...)` computes Minkowski
+  tensors directly on an isosurface extracted from a continuous 3D scalar field
+  (e.g. segmentation probability maps with `level=0.5`, signed distance
+  functions with `level=0.0, interior='below'`, or intensity volumes),
+  preserving sub-voxel boundary interpolation instead of thresholding to a
+  binary mask first. Supports `interior='above' | 'below'`, `autolabel`,
+  exterior `pad` / `pad_value`, `return_count`, and `return_meshes`. (#143)
+- `examples/scalar_field_demo.ipynb` demonstrating `minkowski_tensors_from_scalar_field()`
+  on a low-resolution binary sphere compared against a Gaussian-filtered scalar field
+  (`skimage.filters.gaussian`) and a continuous SDF against analytical sphere values. (#179)
 - `pykarambola.invariants` module for computing rotational invariants from Minkowski tensors (#102)
   - `compute_invariants(tensors_dict, max_degree, symmetry, deduplicate_scalars)` builds polynomial invariants up to degree 3 from any combination of rank-0/1/2 tensors (not limited to the 14 standard Minkowski tensors)
   - `decompose_all(tensors_dict)` decomposes tensors into irreducible representations (trace/traceless split for rank-2)
   - `filter_by_degree(invs, degree)` selects invariants of one or more polynomial degrees (1, 2, or 3) across all symmetry groups
   - Symmetry groups: `O3` (true scalars), `SO3` (adds pseudo-scalars), `SO2` (z-rotation), and `O2` (z-rotation + xy-plane reflections, omitting 2D pseudo-scalars `wed1_`/`wed2_`/`tp_im_`)
   - Linearly dependent scalars are deduplicated automatically (e.g. `Tr(w102) = w100`, so `Tr(w102)/3 = w100/3`); non-tensor keys (`*_eigvals`/`*_eigvecs`, `msm_ql`/`msm_wl`) are dropped with a warning, and key collisions raise `ValueError`
+
+### Performance
+- Per-component mesh extraction in `minkowski_tensors`
+  (`center='centroid_mesh', center_per_label=True`),
+  `minkowski_tensors_from_label_image(..., autolabel=True, return_meshes=True)`,
+  and `minkowski_tensors_from_scalar_field(..., autolabel=True, return_meshes=True)`
+  now groups faces in a single stable sort pass and remaps vertex indices via
+  `np.searchsorted`, reducing scaling from O(K × (V + F)) to O((V + F) log V)
+  for meshes with K components, and avoids a duplicate component-labeling pass
+  in `minkowski_tensors_from_label_image`. (#180)
+
+### Fixed
+- `minkowski_tensors()`, `minkowski_tensors_from_label_image()`, and
+  `minkowski_tensors_from_scalar_field()` now validate `compute`,
+  `compute_eigensystems`, `msm_max_l`, and `center` (including rejecting
+  non-finite or complex `(3,)` center coordinates) upfront before returning
+  empty results on empty inputs. (#180, #179)
+- `_label_mesh_components()` now renumbers component labels contiguously from
+  `1..K` even when face vertex indices contain unreferenced gaps. (#179)
+- `minkowski_tensors_from_scalar_field()` now uses a scale-aware automatic
+  exterior padding fallback (`max(1.0, abs(level) * 1e-6)`) so `pad_value=None`
+  remains strictly on the exterior side even for large `|level| >= 2**53`. (#179)
 
 ---
 
