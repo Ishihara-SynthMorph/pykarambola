@@ -77,13 +77,6 @@ def _extract_result(mink_result):
     return r
 
 
-def _build_label_dict(raw, wanted, label):
-    """Extract the result for a single label from a raw dict."""
-    if label in raw:
-        return _extract_result(raw[label])
-    return None
-
-
 def _compute_mesh_centroid(verts, faces):
     """Volume-weighted centroid via the divergence theorem (equivalent to w010/w000).
 
@@ -100,6 +93,97 @@ def _compute_mesh_centroid(verts, faces):
     if abs(d_sum) < 1e-12:
         return np.zeros(3), False
     return np.einsum('i,ij->j', d, v0 + v1 + v2) / (4.0 * d_sum), True
+
+
+def _compute_mesh_centroids_per_label(verts, faces, face_labels):
+    """Compute per-label volume-weighted centroids in one vectorized O(F) pass.
+
+    Returns ``{int(lab): (centroid, success)}`` matching
+    ``_compute_mesh_centroid`` on each label's face subset without splitting
+    the mesh or detaching shared boundaries.
+    """
+    face_labels_arr = np.asarray(face_labels, dtype=np.int64)
+    unique_labels, inv = np.unique(face_labels_arr, return_inverse=True)
+    L = len(unique_labels)
+    if L == 0:
+        return {}
+    v0 = verts[faces[:, 0]]
+    v1 = verts[faces[:, 1]]
+    v2 = verts[faces[:, 2]]
+    d = np.einsum('ij,ij->i', v0, np.cross(v1 - v0, v2 - v0))
+    d_sums = np.bincount(inv, weights=d, minlength=L)
+    v_sum = v0 + v1 + v2
+    num = np.empty((L, 3), dtype=np.float64)
+    for ax in range(3):
+        num[:, ax] = np.bincount(inv, weights=d * v_sum[:, ax], minlength=L)
+    centroids = {}
+    for idx, lab in enumerate(unique_labels):
+        d_sum = float(d_sums[idx])
+        if abs(d_sum) < 1e-12:
+            centroids[int(lab)] = (np.zeros(3, dtype=np.float64), False)
+        else:
+            centroids[int(lab)] = (num[idx] / (4.0 * d_sum), True)
+    return centroids
+
+
+def _compute_autolabel_voxel_centroids(
+    binary, verts_raw, faces, face_labels_arr, spacing_arr, crop_origin, pad_offset, sk_label
+):
+    """Compute per-surface-component voxel centroids for autolabel=True."""
+    unique_comps = np.unique(face_labels_arr)
+    vox_labels, n_vox_comps = sk_label(binary > 0, connectivity=1, return_num=True)
+    nz_coords = np.argwhere(binary > 0)
+    if len(nz_coords) == 0 or n_vox_comps == 0:
+        return {int(c): np.zeros(3, dtype=np.float64) for c in unique_comps}
+
+    nz_labs = vox_labels[nz_coords[:, 0], nz_coords[:, 1], nz_coords[:, 2]]
+    vox_counts = np.bincount(nz_labs, minlength=n_vox_comps + 1)
+    vox_sums = np.zeros((n_vox_comps + 1, 3), dtype=np.float64)
+    for d in range(3):
+        vox_sums[:, d] = np.bincount(nz_labs, weights=nz_coords[:, d], minlength=n_vox_comps + 1)
+
+    grid = verts_raw / spacing_arr
+    rounded = np.rint(grid)
+    frac_mask = np.abs(grid - rounded) >= 1e-9
+    shape_max = np.array(binary.shape, dtype=np.int64) - 1
+    grid_snapped = np.where(frac_mask, grid, rounded)
+    p0 = np.clip(np.floor(grid_snapped).astype(np.int64), 0, shape_max)
+    p1 = np.clip(np.ceil(grid_snapped).astype(np.int64), 0, shape_max)
+    vl0 = vox_labels[p0[:, 0], p0[:, 1], p0[:, 2]]
+    vl1 = vox_labels[p1[:, 0], p1[:, 1], p1[:, 2]]
+    is_grid_edge = np.sum(frac_mask, axis=1) == 1
+    vert_vlab = np.where(is_grid_edge, np.maximum(vl0, vl1), 0)
+
+    vert_comp = np.zeros(len(verts_raw), dtype=np.int64)
+    vert_comp[faces.ravel()] = np.repeat(face_labels_arr, 3)
+
+    comp_to_vlabs = {}
+    valid_mask = (vert_comp > 0) & (vert_vlab > 0)
+    if np.any(valid_mask):
+        pairs = np.unique(
+            np.column_stack((vert_comp[valid_mask], vert_vlab[valid_mask])),
+            axis=0,
+        )
+        for c, vl in pairs:
+            comp_to_vlabs.setdefault(int(c), []).append(int(vl))
+
+    comp_centers = {}
+    for comp in unique_comps:
+        c_int = int(comp)
+        vlabs = comp_to_vlabs.get(c_int)
+        if vlabs:
+            vl_arr = np.asarray(vlabs, dtype=np.int64)
+            total_count = int(vox_counts[vl_arr].sum())
+            if total_count > 0:
+                mean_grid = vox_sums[vl_arr].sum(axis=0) / total_count
+                comp_centers[c_int] = mean_grid * spacing_arr + crop_origin - pad_offset
+                continue
+        comp_verts = verts_raw[vert_comp == c_int]
+        if len(comp_verts) > 0:
+            comp_centers[c_int] = comp_verts.mean(axis=0) + crop_origin - pad_offset
+        else:
+            comp_centers[c_int] = np.zeros(3, dtype=np.float64)
+    return comp_centers
 
 
 def _ensure_outward_normals(verts, faces):
@@ -128,12 +212,14 @@ def _label_mesh_components(faces):
     faces = np.asarray(faces, dtype=np.int64)
     if len(faces) == 0:
         return np.empty(0, dtype=np.intp)
-    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [0, 2]]])
-    n = int(faces.max()) + 1
+    _, inv = np.unique(faces, return_inverse=True)
+    compacted = inv.reshape(-1, 3)
+    n = int(compacted.max()) + 1
+    edges = np.concatenate([compacted[:, [0, 1]], compacted[:, [1, 2]], compacted[:, [0, 2]]])
     data = np.ones(len(edges), dtype=np.int8)
     graph = csr_matrix((data, (edges[:, 0], edges[:, 1])), shape=(n, n))
     _, vertex_labels = _sp_connected_components(graph, directed=False)
-    raw = vertex_labels[faces[:, 0]]
+    raw = vertex_labels[compacted[:, 0]]
     _, contiguous = np.unique(raw, return_inverse=True)
     return contiguous.astype(np.intp) + 1
 
@@ -366,12 +452,12 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
     verts : (V, 3) array_like or Triangulation
         Vertex positions, or a ``Triangulation`` object returned by any parser
         (``parse_obj_file``, ``parse_off_file``, ``parse_poly_file``,
-        ``parse_glb_file``). When a ``Triangulation`` is passed, ``faces``
-        may be omitted and ``labels`` defaults to the triangulation's own
-        label array (if any).
+        ``parse_glb_file``, ``parse_stl_file``). When a ``Triangulation`` is
+        passed, ``faces`` is ignored and ``labels`` defaults to the
+        triangulation's own explicit label array (if any).
     faces : (F, 3) array_like or None
         Triangle vertex indices. Required when *verts* is an array; ignored
-        (may be ``None``) when *verts* is a ``Triangulation``.
+        when *verts* is a ``Triangulation``.
     labels : (F,) array_like, 'auto', or None
         Per-face labels. If None, treat as a single body.
         If ``'auto'``, connected mesh components are detected automatically
@@ -386,7 +472,7 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
             to the C++ ``--reference_centroid`` flag. Each rank-2 tensor uses
             its own reference vector derived from its prerequisite Minkowski
             scalar and vector (e.g. ``w020`` uses ``w010 / w000``). Always
-            computed per-label regardless of ``center_scope``.
+            computed per-label regardless of ``center_per_label``.
 
         ``'centroid_mesh'``: volume-weighted center of mass computed via the
             divergence theorem (``w010 / w000`` geometrically). Vertices are
@@ -396,18 +482,13 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
 
         ``(3,)`` array: shift all vertices by ``-center`` before computing.
 
-        .. deprecated::
-            ``center='centroid'`` is deprecated; use
-            ``center='reference_centroid'`` instead.
-
     center_per_label : bool, optional
         Controls centroid scope when ``labels`` is provided and
         ``center='centroid_mesh'``. Ignored for ``'reference_centroid'``
         (always per-label) and explicit array centers.
 
         ``True`` (default): centroid computed independently for each
-            labeled sub-mesh. Matches the behavior of
-            ``minkowski_tensors_from_label_image``.
+            label, without splitting shared boundaries between labels.
 
         ``False``: centroid computed from the entire mesh (all faces)
             and applied as a single shift to every label.
@@ -417,13 +498,14 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
         'all' (adds w103, w104, msm), or list of names.
     compute_eigensystems : bool, optional
         Whether to compute eigenvalues and eigenvectors for each rank-2
-        tensor in the output. Default is True. When False, rank-2 tensors
-        (3×3 matrices) are still computed and returned; only the
+        tensor in the output (and ``w104_eigvals`` when ``w104`` is computed).
+        Default is True. When False, rank-2 tensors (3×3 matrices) and
+        ``w104`` (6×6 matrix) are still computed and returned; only the
         eigendecomposition (``*_eigvals`` / ``*_eigvecs`` keys) is skipped.
-        This avoids six ``np.linalg.eigh`` calls per label, which can
-        dominate runtime for large batch jobs that do not need eigensystems.
-        Raises ``ValueError`` if any beta-derived quantity is requested
-        alongside ``compute_eigensystems=False``.
+        This avoids six ``np.linalg.eigh`` calls per label (and ``w104``
+        ``eigvalsh`` when requested), which can dominate runtime for large
+        batch jobs that do not need eigensystems. Raises ``ValueError`` if any
+        beta-derived quantity is requested alongside ``compute_eigensystems=False``.
     return_count : bool, optional
         If True, return a ``(results, n_objects)`` tuple where ``n_objects``
         is the total number of connected components across all labels,
@@ -454,23 +536,39 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
     form.  A future release may deprecate the flat-dict form in favour of
     always returning ``{label: dict}``; see issue #48.
     """
+    return _minkowski_tensors_impl(
+        verts, faces=faces, labels=labels, center=center,
+        center_per_label=center_per_label, compute=compute,
+        compute_eigensystems=compute_eigensystems, return_count=return_count,
+        msm_max_l=msm_max_l, label_centers=None,
+    )
+
+
+def _minkowski_tensors_impl(
+    verts: Union[np.ndarray, Triangulation], faces=None, labels=None,
+    center=None, center_per_label=True, compute='standard',
+    compute_eigensystems=True, return_count=False, msm_max_l=8,
+    label_centers=None,
+):
+    """Internal implementation of minkowski_tensors supporting precomputed label_centers."""
     # Issue #90: accept Triangulation objects directly
     if isinstance(verts, Triangulation):
         tri = verts
         tri._consolidate_lists()
-        if faces is None:
-            faces = tri._faces
+        # Always ignore explicit faces when a Triangulation is provided.
+        faces = tri._faces
         if labels is None and tri._labels is not None:
-            raw_labels = tri._labels
-            unique_raw = np.unique(raw_labels)
-            # Use the triangulation's labels only when they carry meaningful
-            # per-body information: skip if all faces share a single default
-            # label (0 from from_arrays, or LABEL_UNASSIGNED from parsers).
-            has_meaningful_labels = not (
-                len(unique_raw) == 1 and unique_raw[0] in (0, LABEL_UNASSIGNED)
-            )
-            if has_meaningful_labels:
-                labels = raw_labels
+            if getattr(tri, '_has_explicit_labels', False):
+                labels = tri._labels
+            else:
+                raw_labels = tri._labels
+                unique_raw = np.unique(raw_labels)
+                has_meaningful_labels = (
+                    len(unique_raw) > 0
+                    and not (len(unique_raw) == 1 and unique_raw[0] in (0, LABEL_UNASSIGNED))
+                )
+                if has_meaningful_labels:
+                    labels = raw_labels
         verts = tri._verts
     elif faces is None:
         raise TypeError(
@@ -480,40 +578,51 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
     verts = np.asarray(verts, dtype=np.float64)
     faces = np.asarray(faces, dtype=np.int64)
 
-    # Expand 'auto' labels: detect connected mesh components
-    if isinstance(labels, str) and labels == 'auto':
-        labels = _label_mesh_components(faces)
+    # Expand 'auto' labels or validate explicit labels
+    if isinstance(labels, str):
+        if labels == 'auto':
+            labels = _label_mesh_components(faces)
+        else:
+            raise ValueError(
+                f"Unknown labels value: {labels!r}; "
+                "expected 'auto', a 1D integer array, or None."
+            )
+
+    face_labels = None
+    if labels is not None:
+        face_labels = np.asarray(labels, dtype=np.int64)
+        if face_labels.ndim != 1 or len(face_labels) != len(faces):
+            raise ValueError(
+                f"labels must be a 1D array with length equal to len(faces) ({len(faces)}), "
+                f"got shape {face_labels.shape}"
+            )
 
     # Determine which functionals to compute and validate center upfront
     wanted = _resolve_wanted_functionals(compute, compute_eigensystems, msm_max_l)
     _validate_center(center, allow_centroid_voxel=False)
 
-    # --- Special dispatch: centroid_mesh + per_label + labels provided ---
-    # Each labeled sub-mesh gets its own center of mass shift before dispatch.
-    if isinstance(center, str) and center == 'centroid_mesh' and labels is not None and center_per_label:
-        per_label_out = {}
-        n_objects = 0
-        for lab, (sub_verts, sub_faces) in _split_mesh_by_labels(verts, faces, labels).items():
-            centroid, ok = _compute_mesh_centroid(sub_verts, sub_faces)
+    # --- Per-label centroid_mesh without detaching shared boundaries ---
+    if (
+        label_centers is None
+        and isinstance(center, str)
+        and center == 'centroid_mesh'
+        and face_labels is not None
+        and center_per_label
+    ):
+        centroids_map = _compute_mesh_centroids_per_label(verts, faces, face_labels)
+        label_centers = {}
+        for lab in sorted(centroids_map):
+            c, ok = centroids_map[lab]
             if not ok:
                 warnings.warn(
                     f"Mesh centroid denominator near zero for label {lab}; "
                     "falling back to origin reference.",
                     stacklevel=2,
                 )
-                shifted_verts = sub_verts
+                label_centers[lab] = np.zeros(3, dtype=np.float64)
             else:
-                shifted_verts = sub_verts - centroid
-            if return_count:
-                n_objects += _count_mesh_components(sub_faces)
-            per_label_out[lab] = minkowski_tensors(
-                shifted_verts, sub_faces, labels=None, center=None,
-                compute=compute, compute_eigensystems=compute_eigensystems,
-                return_count=False, msm_max_l=msm_max_l,
-            )
-        if return_count:
-            return per_label_out, n_objects
-        return per_label_out
+                label_centers[lab] = c
+        center = None
 
     # --- centroid_mesh global scope (or no labels): shift full mesh then proceed ---
     if isinstance(center, str) and center == 'centroid_mesh':
@@ -541,9 +650,6 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
             verts = verts - center
 
     # Build triangulation
-    face_labels = None
-    if labels is not None:
-        face_labels = np.asarray(labels, dtype=np.int64)
     surface = Triangulation.from_arrays(verts, faces, labels=face_labels)
 
     # Issue #94: warn for open / non-manifold surfaces
@@ -552,7 +658,7 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
         warnings.warn(
             "Open surface detected"
             f" (label{'s' if len(_open_labels) > 1 else ''} {sorted(_open_labels)}): "
-            "volume-dependent quantities (w000, w020) are unreliable for open meshes "
+            "volume-dependent quantities (w000, w010, w020) are unreliable for open meshes "
             "and will be set to NaN.",
             UserWarning,
             stacklevel=2,
@@ -565,14 +671,14 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
         )
 
     # Collect all unique labels
-    if labels is not None:
-        unique_labels = sorted(set(int(x) for x in labels))
+    if face_labels is not None:
+        unique_labels = sorted(set(int(x) for x in face_labels))
     else:
         unique_labels = [0]
 
     # --- Compute scalars ---
     # Only compute prerequisite scalars for centroid mode or direct request (#47)
-    raw_w000 = calculate_w000(surface) if (
+    raw_w000 = calculate_w000(surface, ref_vecs=label_centers) if (
         _any_needed(wanted, ['w000', 'w010']) or (use_centroid and 'w020' in wanted)
     ) else {}
     raw_w100 = calculate_w100(surface) if (
@@ -586,16 +692,16 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
     ) else {}
 
     # --- Compute vectors ---
-    raw_w010 = calculate_w010(surface) if (
+    raw_w010 = calculate_w010(surface, ref_vecs=label_centers) if (
         'w010' in wanted or (use_centroid and 'w020' in wanted)
     ) else {}
-    raw_w110 = calculate_w110(surface) if (
+    raw_w110 = calculate_w110(surface, ref_vecs=label_centers) if (
         'w110' in wanted or (use_centroid and 'w120' in wanted)
     ) else {}
-    raw_w210 = calculate_w210(surface) if (
+    raw_w210 = calculate_w210(surface, ref_vecs=label_centers) if (
         'w210' in wanted or (use_centroid and 'w220' in wanted)
     ) else {}
-    raw_w310 = calculate_w310(surface) if (
+    raw_w310 = calculate_w310(surface, ref_vecs=label_centers) if (
         'w310' in wanted or (use_centroid and 'w320' in wanted)
     ) else {}
 
@@ -604,7 +710,7 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
         if use_centroid:
             raw_w020 = calculate_w020(surface, raw_w000, raw_w010)
         else:
-            raw_w020 = calculate_w020(surface)
+            raw_w020 = calculate_w020(surface, ref_vecs=label_centers)
     else:
         raw_w020 = {}
 
@@ -612,7 +718,7 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
         if use_centroid:
             raw_w120 = calculate_w120(surface, raw_w100, raw_w110)
         else:
-            raw_w120 = calculate_w120(surface)
+            raw_w120 = calculate_w120(surface, ref_vecs=label_centers)
     else:
         raw_w120 = {}
 
@@ -620,7 +726,7 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
         if use_centroid:
             raw_w220 = calculate_w220(surface, raw_w200, raw_w210)
         else:
-            raw_w220 = calculate_w220(surface)
+            raw_w220 = calculate_w220(surface, ref_vecs=label_centers)
     else:
         raw_w220 = {}
 
@@ -628,7 +734,7 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
         if use_centroid:
             raw_w320 = calculate_w320(surface, raw_w300, raw_w310)
         else:
-            raw_w320 = calculate_w320(surface)
+            raw_w320 = calculate_w320(surface, ref_vecs=label_centers)
     else:
         raw_w320 = {}
 
@@ -639,6 +745,16 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
     raw_w103 = calculate_w103(surface) if 'w103' in wanted else {}
     raw_w104 = calculate_w104(surface) if 'w104' in wanted else {}
     raw_msm = calculate_sphmink(surface, max_l=msm_max_l) if 'msm' in wanted else {}
+
+    # Issue #94 / #187: patch volume-dependent quantities to NaN for open surfaces
+    # before computing eigensystems or derived scalars (beta, trace, trace_ratio).
+    for lab in _open_labels:
+        if lab in raw_w000:
+            raw_w000[lab].result = float('nan')
+        if lab in raw_w010:
+            raw_w010[lab].result = np.full(3, np.nan)
+        if lab in raw_w020:
+            raw_w020[lab].result.set_nan()
 
     # Map names to raw results
     all_raw = {
@@ -670,8 +786,13 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
                 out['msm_wl'] = np.array(sph.wl)
             else:
                 out[name] = _extract_result(raw[label])
-                if name == 'w104':
-                    out['w104_eigvals'] = np.linalg.eigh(out['w104'])[0]
+                if name == 'w104' and compute_eigensystems:
+                    mat104 = out['w104']
+                    if np.all(np.isfinite(mat104)):
+                        evs = np.linalg.eigvalsh(mat104)
+                        out['w104_eigvals'] = evs[np.argsort(np.abs(evs), kind='stable')]
+                    else:
+                        out['w104_eigvals'] = np.full(6, np.nan)
 
         # Add eigensystems
         for name in _RANK2:
@@ -680,21 +801,25 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
                 out[f'{name}_eigvals'] = np.array(es.eigen_values)
                 out[f'{name}_eigvecs'] = np.array(es.eigen_vectors).T  # columns = eigenvectors
 
-        # Beta (anisotropy scalar): min(|λ|) / max(|λ|), NaN when max|λ|≈0
+        # Beta (anisotropy scalar): min(|λ|) / max(|λ|), NaN when non-finite or max|λ|≈0
         for name in _RANK2:
             beta_key = f'{name}_beta'
             if beta_key in wanted and f'{name}_eigvals' in out:
-                abs_eigs = np.abs(out[f'{name}_eigvals'])
-                max_eig = float(abs_eigs.max())
-                if max_eig < 1e-12:
-                    warnings.warn(
-                        f"Beta for {name} (label {label}): max|eigenvalue| is near zero; "
-                        "returning NaN.",
-                        stacklevel=2,
-                    )
+                eigvals = out[f'{name}_eigvals']
+                if not np.all(np.isfinite(eigvals)):
                     out[beta_key] = float('nan')
                 else:
-                    out[beta_key] = float(abs_eigs.min()) / max_eig
+                    abs_eigs = np.abs(eigvals)
+                    max_eig = float(abs_eigs.max())
+                    if max_eig < 1e-12:
+                        warnings.warn(
+                            f"Beta for {name} (label {label}): max|eigenvalue| is near zero; "
+                            "returning NaN.",
+                            stacklevel=2,
+                        )
+                        out[beta_key] = float('nan')
+                    else:
+                        out[beta_key] = float(abs_eigs.min()) / max_eig
 
         # Traces and trace ratios
         for tensor_name in _RANK2:
@@ -714,7 +839,9 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
                 scalar_name = _TRACE_DENOM.get(tensor_name)
                 if scalar_name is not None and scalar_name in out:
                     denom = out[scalar_name]
-                    if abs(denom) < 1e-12:
+                    if not (np.isfinite(trace) and np.isfinite(denom)):
+                        out[ratio_key] = float('nan')
+                    elif abs(denom) < 1e-12:
                         warnings.warn(
                             f"Trace ratio for {tensor_name} (label {label}): "
                             f"{scalar_name} is near zero; returning NaN.",
@@ -726,33 +853,24 @@ def minkowski_tensors(verts: Union[np.ndarray, Triangulation], faces=None, label
 
         per_label[label] = out
 
-    # Issue #94: patch NaN for volume-dependent quantities on open surfaces
-    for lab in _open_labels:
-        if lab in per_label:
-            if 'w000' in per_label[lab]:
-                per_label[lab]['w000'] = float('nan')
-            if 'w020' in per_label[lab]:
-                per_label[lab]['w020'] = np.full((3, 3), np.nan)
-
     # Warn if any label has negative volume (likely inverted face winding)
     if 'w000' in wanted:
         for lab, out in per_label.items():
             if 'w000' in out and out['w000'] < 0:
                 warnings.warn(
                     f"Negative volume (w000={out['w000']:.6g}) detected"
-                    f"{f' for label {lab}' if labels is not None else ''}. "
+                    f"{f' for label {lab}' if face_labels is not None else ''}. "
                     "This usually indicates inverted face winding (inward normals).",
                     stacklevel=2,
                 )
 
     # Build final result
-    result = per_label[0] if labels is None else per_label
+    result = per_label[0] if face_labels is None else per_label
 
     if return_count:
-        face_labels_arr = np.asarray(labels, dtype=np.int64) if labels is not None else None
-        if labels is not None:
+        if face_labels is not None:
             n_objects = sum(
-                _count_mesh_components(faces[face_labels_arr == lab])
+                _count_mesh_components(faces[face_labels == lab])
                 for lab in unique_labels
             )
         else:
@@ -826,8 +944,8 @@ def minkowski_tensors_from_label_image(
         label. Default is True.
     return_count : bool, optional
         If True, return a ``(results, n_objects)`` tuple where ``n_objects``
-        is the total number of connected components across all labels.
-        Default is False.
+        is the total number of connected surface components across succeeded
+        labels. Default is False.
     autolabel : bool, optional
         If False (default), compute tensors for each unique non-zero label
         value as a single body; results are keyed by label value (int).
@@ -835,7 +953,7 @@ def minkowski_tensors_from_label_image(
         build a single mesh from all non-zero voxels, and detect connected
         components automatically (equivalent to calling
         ``minkowski_tensors(..., labels='auto')``). Results are keyed by
-        0-based component index (``0``, ``1``, …).
+        1-based component index (``1``, ``2``, …).
     pad : bool, optional
         If True (default), apply a 1-voxel zero-padding on all six faces of
         the label image before passing it to ``marching_cubes``. This ensures
@@ -891,6 +1009,15 @@ def minkowski_tensors_from_label_image(
     _resolve_wanted_functionals(compute, compute_eigensystems, msm_max_l)
     _validate_center(center, allow_centroid_voxel=True)
 
+    def _empty_label_return():
+        if return_count and return_meshes:
+            return {}, 0, {}
+        if return_count:
+            return {}, 0
+        if return_meshes:
+            return {}, {}
+        return {}
+
     label_image = np.asarray(label_image)
     if not np.issubdtype(label_image.dtype, np.integer):
         warnings.warn(
@@ -913,16 +1040,16 @@ def minkowski_tensors_from_label_image(
     unique_labels = np.unique(label_image)
     unique_labels = unique_labels[unique_labels != 0]
 
+    if len(unique_labels) == 0:
+        return _empty_label_return()
+
     # Pre-compute per-label bounding boxes in one pass so the per-label loop
     # can crop the image before calling marching_cubes instead of operating on
     # the full image each time.  This is O(image_size) once rather than
     # O(N_labels × image_size).  (#156)
     _shape = label_image.shape
     _sp = np.array(spacing, dtype=np.float64)
-    if len(unique_labels) > 0:
-        _label_bboxes = {p.label: p.bbox for p in regionprops(label_image)}
-    else:
-        _label_bboxes = {}
+    _label_bboxes = {p.label: p.bbox for p in regionprops(label_image)}
 
     def _crop_label(lab_int):
         """Return (cropped_float64_mask, crop_origin_physical).
@@ -969,26 +1096,48 @@ def minkowski_tensors_from_label_image(
 
         binary = (crop != 0).astype(np.float64)
         try:
-            verts, faces, _, _ = marching_cubes(binary, level=level, spacing=spacing,
-                                                gradient_direction='ascent')
+            verts_raw, faces, _, _ = marching_cubes(
+                binary, level=level, spacing=spacing, gradient_direction='ascent'
+            )
         except Exception as exc:
             raise RuntimeError(f"marching_cubes failed on binary mask: {exc}") from exc
-        verts = verts + crop_origin - _pad_offset
+        if len(faces) == 0:
+            return _empty_label_return()
+        verts_raw = np.asarray(verts_raw, dtype=np.float64)
+        verts = verts_raw + crop_origin - _pad_offset
         faces = _ensure_outward_normals(verts, faces)
+        face_labels_arr = _label_mesh_components(faces)
         # centroid_voxel is not supported by minkowski_tensors; pre-compute it here.
         if isinstance(center, str) and center == 'centroid_voxel':
-            nz_coords = np.argwhere(binary > 0)
-            mt_center = (nz_coords.mean(axis=0) * np.array(spacing) + crop_origin - _pad_offset
-                         if len(nz_coords) else np.zeros(3))
+            if center_per_label:
+                comp_centers = _compute_autolabel_voxel_centroids(
+                    binary, verts_raw, faces, face_labels_arr,
+                    _sp, crop_origin, _pad_offset, sk_label,
+                )
+                autolabel_result = _minkowski_tensors_impl(
+                    verts, faces, labels=face_labels_arr,
+                    center=None, center_per_label=center_per_label,
+                    compute=compute, compute_eigensystems=compute_eigensystems,
+                    return_count=return_count, msm_max_l=msm_max_l,
+                    label_centers=comp_centers,
+                )
+            else:
+                nz_coords = np.argwhere(binary > 0)
+                mt_center = (nz_coords.mean(axis=0) * _sp + crop_origin - _pad_offset
+                             if len(nz_coords) else np.zeros(3))
+                autolabel_result = minkowski_tensors(
+                    verts, faces, labels=face_labels_arr,
+                    center=mt_center, center_per_label=center_per_label,
+                    compute=compute, compute_eigensystems=compute_eigensystems,
+                    return_count=return_count, msm_max_l=msm_max_l,
+                )
         else:
-            mt_center = center
-        face_labels_arr = _label_mesh_components(faces)
-        autolabel_result = minkowski_tensors(
-            verts, faces, labels=face_labels_arr,
-            center=mt_center, center_per_label=center_per_label,
-            compute=compute, compute_eigensystems=compute_eigensystems,
-            return_count=return_count, msm_max_l=msm_max_l,
-        )
+            autolabel_result = minkowski_tensors(
+                verts, faces, labels=face_labels_arr,
+                center=center, center_per_label=center_per_label,
+                compute=compute, compute_eigensystems=compute_eigensystems,
+                return_count=return_count, msm_max_l=msm_max_l,
+            )
         if not return_meshes:
             return autolabel_result
         if return_count:
@@ -1000,23 +1149,16 @@ def minkowski_tensors_from_label_image(
             return results, n_objects_total, meshes
         return results, meshes
 
-    # --- Count connected components upfront if requested ---
-    n_objects_total = 0
-    if return_count:
-        for lab in unique_labels:
-            crop_mask, _ = _crop_label(int(lab))
-            _, n = sk_label(crop_mask, return_num=True)
-            n_objects_total += n
-
-    # --- Compute global center upfront for center_scope='global' ---
+    # --- Compute global center upfront when center_per_label=False ---
     global_center = None
     label_meshes = None  # cache to avoid running marching_cubes twice
+    failed_labels = set()
     if (not center_per_label
             and isinstance(center, str)
             and center in ('centroid_mesh', 'centroid_voxel')):
         if center == 'centroid_voxel':
             nz_coords = np.argwhere(label_image != 0)
-            global_center = (nz_coords.mean(axis=0) * np.array(spacing) - _pad_offset
+            global_center = (nz_coords.mean(axis=0) * _sp - _pad_offset
                              if len(nz_coords) > 0 else np.zeros(3))
         else:  # centroid_mesh global: merge all label meshes
             label_meshes = {}
@@ -1034,6 +1176,7 @@ def minkowski_tensors_from_label_image(
                     all_faces_list.append(f + vert_offset)
                     vert_offset += len(v)
                 except Exception as exc:
+                    failed_labels.add(lab_int)
                     warnings.warn(
                         f"marching_cubes failed for label {lab_int}: {exc}",
                         stacklevel=2,
@@ -1057,73 +1200,75 @@ def minkowski_tensors_from_label_image(
     if return_meshes:
         meshes_out = dict(label_meshes) if label_meshes is not None else {}
 
+    n_objects_total = 0
     results = {}
     for lab in unique_labels:
         lab = int(lab)
+        if lab in failed_labels:
+            continue
 
         # Use cached mesh if available (avoids re-running marching_cubes)
-        if label_meshes is not None and lab in label_meshes:
-            cached = label_meshes[lab]
-        else:
-            cached = None
+        cached_mesh = label_meshes.get(lab) if label_meshes is not None else None
 
-        if cached is None:
-            crop_mask, crop_origin = _crop_label(lab)
-        else:
+        if cached_mesh is not None:
+            verts, faces = cached_mesh
             crop_mask = crop_origin = None
+        else:
+            crop_mask, crop_origin = _crop_label(lab)
+            try:
+                verts, faces, _, _ = marching_cubes(crop_mask, level=level, spacing=spacing,
+                                                    gradient_direction='ascent')
+            except Exception as exc:
+                warnings.warn(
+                    f"marching_cubes failed for label {lab}: {exc}",
+                    stacklevel=2,
+                )
+                continue
+            verts = verts + crop_origin - _pad_offset
+            faces = _ensure_outward_normals(verts, faces)
 
-        for result_key, cached_mesh in [(lab, cached)]:
+        # Determine center for this entry
+        if global_center is not None:
+            label_center = global_center
+        elif isinstance(center, str) and center == 'centroid_mesh':
+            # Volume-weighted center of mass via the divergence theorem.
+            # Uses _ensure_outward_normals result so normals are outward.
+            centroid, ok = _compute_mesh_centroid(verts, faces)
+            if not ok:
+                warnings.warn(
+                    f"Mesh centroid denominator near zero for label {lab}; "
+                    "falling back to origin reference.",
+                    stacklevel=2,
+                )
+                label_center = np.zeros(3)
+            else:
+                label_center = centroid
+        elif isinstance(center, str) and center == 'centroid_voxel':
             if cached_mesh is not None:
-                verts, faces = cached_mesh
+                # Recompute from the full image when using a cached mesh
+                # (crop_mask is not available in this branch).
+                voxel_coords = np.argwhere(label_image == lab)
+                label_center = voxel_coords.mean(axis=0) * _sp - _pad_offset
             else:
-                try:
-                    verts, faces, _, _ = marching_cubes(crop_mask, level=level, spacing=spacing,
-                                                        gradient_direction='ascent')
-                except Exception as exc:
-                    warnings.warn(
-                        f"marching_cubes failed for {result_key}: {exc}",
-                        stacklevel=2,
-                    )
-                    continue
-                verts = verts + crop_origin - _pad_offset
-                faces = _ensure_outward_normals(verts, faces)
+                voxel_coords = np.argwhere(crop_mask > 0)  # (N, 3)
+                label_center = voxel_coords.mean(axis=0) * _sp + crop_origin - _pad_offset
+        elif isinstance(center, str) and center == 'reference_centroid':
+            label_center = 'reference_centroid'
+        else:
+            label_center = center
 
-            # Determine center for this entry
-            if global_center is not None:
-                label_center = global_center
-            elif isinstance(center, str) and center == 'centroid_mesh':
-                # Volume-weighted center of mass via the divergence theorem.
-                # Uses _ensure_outward_normals result so normals are outward.
-                centroid, ok = _compute_mesh_centroid(verts, faces)
-                if not ok:
-                    warnings.warn(
-                        f"Mesh centroid denominator near zero for {result_key}; "
-                        "falling back to origin reference.",
-                        stacklevel=2,
-                    )
-                    label_center = np.zeros(3)
-                else:
-                    label_center = centroid
-            elif isinstance(center, str) and center == 'centroid_voxel':
-                if cached_mesh is not None:
-                    # Recompute from the full image when using a cached mesh
-                    # (crop_mask is not available in this branch).
-                    voxel_coords = np.argwhere(label_image == lab)
-                    label_center = voxel_coords.mean(axis=0) * _sp - _pad_offset
-                else:
-                    voxel_coords = np.argwhere(crop_mask > 0)  # (N, 3)
-                    label_center = voxel_coords.mean(axis=0) * _sp + crop_origin - _pad_offset
-            elif isinstance(center, str) and center == 'reference_centroid':
-                label_center = 'reference_centroid'
-            else:
-                label_center = center
-
-            results[result_key] = minkowski_tensors(
-                verts, faces, center=label_center, compute=compute,
-                compute_eigensystems=compute_eigensystems, msm_max_l=msm_max_l,
-            )
-            if meshes_out is not None and result_key not in meshes_out:
-                meshes_out[result_key] = (verts, faces)
+        mt_out = minkowski_tensors(
+            verts, faces, center=label_center, compute=compute,
+            compute_eigensystems=compute_eigensystems, return_count=return_count,
+            msm_max_l=msm_max_l,
+        )
+        if return_count:
+            results[lab], n_lab = mt_out
+            n_objects_total += n_lab
+        else:
+            results[lab] = mt_out
+        if meshes_out is not None and lab not in meshes_out:
+            meshes_out[lab] = (verts, faces)
 
     if return_count and return_meshes:
         return results, n_objects_total, meshes_out

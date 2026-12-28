@@ -53,9 +53,17 @@ class Triangulation:
         tri._validate_faces()
         F = len(tri._faces)
         if labels is not None:
-            tri._labels = np.asarray(labels, dtype=np.int64).copy()
+            lbl_arr = np.asarray(labels, dtype=np.int64).copy()
+            if lbl_arr.ndim != 1 or len(lbl_arr) != F:
+                raise ValueError(
+                    f"labels must be a 1D array with length equal to len(faces) ({F}), "
+                    f"got shape {lbl_arr.shape}"
+                )
+            tri._labels = lbl_arr
+            tri._has_explicit_labels = True
         else:
             tri._labels = np.zeros(F, dtype=np.int64)
+            tri._has_explicit_labels = False
         tri._vertex_numbers = np.arange(len(tri._verts), dtype=np.int64)
         tri._finalized = False
         tri._build_vertex_polygon_lookup()
@@ -74,6 +82,7 @@ class Triangulation:
         self._verts = None           # (V, 3) float64
         self._faces = None           # (F, 3) int64
         self._labels = None          # (F,)   int64
+        self._has_explicit_labels = False
         self._vertex_numbers = None  # (V,)   int64
         self._vertex_triangles = []  # list of lists: triangles per vertex (fallback)
         self._vt_offsets = None      # (V+1,) int64 CSR offsets (accel mode)
@@ -178,6 +187,8 @@ class Triangulation:
     def append_triangle(self, v0, v1, v2, label=LABEL_UNASSIGNED):
         self._faces_list.append((v0, v1, v2))
         self._labels_list.append(label)
+        if label != LABEL_UNASSIGNED:
+            self._has_explicit_labels = True
 
     def _consolidate_lists(self):
         """Convert append-mode lists to arrays."""
