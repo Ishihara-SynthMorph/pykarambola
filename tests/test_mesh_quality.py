@@ -231,6 +231,59 @@ class TestOpenSurface:
         t = _make_python(verts, faces)
         assert np.any(t._neighbours == NEIGHBOUR_UNASSIGNED)
 
+    def test_open_mesh_all_volume_and_w020_derived_quantities_nan(self):
+        """Issue #187: w000, w010, w020, and all w020_* derived keys must be NaN on open meshes."""
+        verts, faces = _open_box_mesh()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = minkowski_tensors(verts, faces, compute='all')
+
+        assert np.isnan(result['w000'])
+        assert result['w010'].shape == (3,) and np.all(np.isnan(result['w010']))
+        assert result['w020'].shape == (3, 3) and np.all(np.isnan(result['w020']))
+        assert result['w020_eigvals'].shape == (3,) and np.all(np.isnan(result['w020_eigvals']))
+        assert result['w020_eigvecs'].shape == (3, 3) and np.all(np.isnan(result['w020_eigvecs']))
+        assert np.isnan(result['w020_beta'])
+        assert np.isnan(result['w020_trace'])
+        assert np.isnan(result['w020_trace_ratio'])
+
+        # No spurious near-zero beta / trace_ratio warnings for NaN open-surface tensors
+        assert not any("near zero" in str(w.message).lower() for w in caught)
+
+        # Surface-dependent quantities remain finite
+        for key in ('w100', 'w110', 'w120', 'w120_beta', 'w120_trace', 'w120_trace_ratio'):
+            assert np.all(np.isfinite(result[key])), f"{key} should remain finite"
+
+    @pytest.mark.parametrize("key", ['w010', 'w020_beta', 'w020_trace', 'w020_trace_ratio'])
+    def test_open_mesh_individual_derived_requests_nan(self, key):
+        """Issue #187: requesting w010 or w020 derived keys alone on an open mesh returns NaN."""
+        verts, faces = _open_box_mesh()
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            result = minkowski_tensors(verts, faces, compute=[key])
+        assert np.all(np.isnan(result[key]))
+
+    def test_open_mesh_mixed_closed_and_open_labels(self):
+        """Issue #187: closed label remains finite while open label is patched to NaN."""
+        v_closed, f_closed = _box_mesh(2, 3, 4)
+        v_open, f_open = _open_box_mesh()
+        v_open = v_open + np.array([20.0, 0.0, 0.0])
+        verts = np.vstack([v_closed, v_open])
+        faces = np.vstack([f_closed, f_open + len(v_closed)])
+        labels = np.array([1] * len(f_closed) + [2] * len(f_open), dtype=np.int64)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = minkowski_tensors(verts, faces, labels=labels, compute='all')
+
+        open_msgs = [str(w.message) for w in caught if "open surface" in str(w.message).lower()]
+        assert len(open_msgs) == 1 and "[2]" in open_msgs[0]
+
+        for key in ('w000', 'w010', 'w020', 'w020_eigvals', 'w020_eigvecs',
+                    'w020_beta', 'w020_trace', 'w020_trace_ratio'):
+            assert np.all(np.isfinite(result[1][key])), f"closed label key {key} should be finite"
+            assert np.all(np.isnan(result[2][key])), f"open label key {key} should be NaN"
+
 
 # ---------------------------------------------------------------------------
 # 2. Degenerate (zero-area) triangles
@@ -557,6 +610,65 @@ class TestTriangulationInput:
         verts, _ = _box_mesh(2, 3, 4)
         with pytest.raises(TypeError, match="faces must be provided"):
             minkowski_tensors(verts)
+
+    def test_single_label_zero_preserved_obj(self, tmp_path):
+        """Issue #187: single label 0 from parse_obj_file(..., with_labels=True) stays nested."""
+        p = tmp_path / "single_obj.obj"
+        p.write_text(
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\n"
+            "o body0\n"
+            "f 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\n",
+            encoding="utf-8",
+        )
+        tri_labeled = parse_obj_file(str(p), with_labels=True)
+        res_labeled = minkowski_tensors(tri_labeled)
+        assert list(res_labeled.keys()) == [0]
+        assert isinstance(res_labeled[0], dict) and 'w000' in res_labeled[0]
+
+        tri_unlabeled = parse_obj_file(str(p), with_labels=False)
+        res_unlabeled = minkowski_tensors(tri_unlabeled)
+        assert 'w000' in res_unlabeled
+
+    def test_single_label_zero_preserved_glb(self, tmp_path):
+        """Issue #187: single label 0 from parse_glb_file(..., with_labels=True) stays nested."""
+        trimesh = pytest.importorskip("trimesh")
+        from pykarambola.io_glb import parse_glb_file
+
+        box = trimesh.creation.box()
+        glb_path = tmp_path / "single.glb"
+        box.export(str(glb_path))
+
+        tri_labeled = parse_glb_file(str(glb_path), with_labels=True)
+        res_labeled = minkowski_tensors(tri_labeled)
+        assert list(res_labeled.keys()) == [0]
+        assert isinstance(res_labeled[0], dict) and 'w000' in res_labeled[0]
+
+        tri_unlabeled = parse_glb_file(str(glb_path), with_labels=False)
+        res_unlabeled = minkowski_tensors(tri_unlabeled)
+        assert 'w000' in res_unlabeled
+
+    def test_single_label_zero_preserved_from_arrays(self):
+        """Issue #187: explicit all-zero labels in from_arrays stay nested; default stays flat."""
+        verts, faces = _box_mesh(2, 3, 4)
+        tri_labeled = Triangulation.from_arrays(verts, faces, labels=np.zeros(len(faces), dtype=int))
+        res_labeled = minkowski_tensors(tri_labeled)
+        assert list(res_labeled.keys()) == [0]
+        assert isinstance(res_labeled[0], dict) and 'w000' in res_labeled[0]
+
+        tri_default = Triangulation.from_arrays(verts, faces)
+        res_default = minkowski_tensors(tri_default)
+        assert 'w000' in res_default
+
+    def test_explicit_faces_ignored_for_triangulation(self):
+        """Issue #187: passing explicit faces with a Triangulation is ignored."""
+        verts, faces = _box_mesh(2, 3, 4)
+        tri = Triangulation.from_arrays(verts, faces)
+        bad_faces = np.array([[0, 1, 2]], dtype=np.int64)
+        res_expected = minkowski_tensors(tri)
+        res_ignored = minkowski_tensors(tri, faces=bad_faces)
+        assert res_ignored['w000'] == pytest.approx(res_expected['w000'], rel=1e-12)
+        assert res_ignored['w100'] == pytest.approx(res_expected['w100'], rel=1e-12)
+        np.testing.assert_allclose(res_ignored['w020'], res_expected['w020'], rtol=1e-12)
 
 
 # ---------------------------------------------------------------------------

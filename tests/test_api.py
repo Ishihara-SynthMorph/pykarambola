@@ -1635,6 +1635,7 @@ class TestScalarField:
         for fn, args, kw in [
             (minkowski_tensors_from_scalar_field, (empty_field, 0.5), {'autolabel': True}),
             (minkowski_tensors_from_label_image, (empty_labels,), {}),
+            (minkowski_tensors_from_label_image, (empty_labels,), {'autolabel': True}),
         ]:
             with pytest.raises(ValueError, match='Unknown compute preset'):
                 fn(*args, compute='bogus', **kw)
@@ -1704,5 +1705,268 @@ class TestScalarField:
             v, f = lab_meshes[comp]
             assert f.min() == 0 and f.max() == len(v) - 1
             assert len(np.unique(f)) == len(v)
+
+
+class TestIssue187Fixes:
+    """Regression tests for public API correctness fixes in Issue #187."""
+
+    @pytest.mark.skipif(not _has_skimage, reason='scikit-image not installed')
+    def test_autolabel_all_zero_label_image_returns_empty(self):
+        """All-zero label_image with autolabel=True returns empty structures without crashing."""
+        empty = np.zeros((10, 10, 10), dtype=np.int32)
+        assert minkowski_tensors_from_label_image(empty, autolabel=True) == {}
+        assert minkowski_tensors_from_label_image(empty, autolabel=True, return_count=True) == ({}, 0)
+        assert minkowski_tensors_from_label_image(empty, autolabel=True, return_meshes=True) == ({}, {})
+        assert minkowski_tensors_from_label_image(
+            empty, autolabel=True, return_count=True, return_meshes=True,
+        ) == ({}, 0, {})
+
+    @pytest.mark.skipif(not _has_skimage, reason='scikit-image not installed')
+    def test_autolabel_centroid_voxel_per_label_vs_global(self):
+        """autolabel=True + center='centroid_voxel' respects center_per_label."""
+        vol = np.zeros((40, 40, 40), dtype=np.int32)
+        vol[2:8, 2:8, 2:8] = 1
+        vol[20:32, 22:34, 18:30] = 2
+        spacing = (1.0, 2.0, 3.0)
+
+        r_auto_per = minkowski_tensors_from_label_image(
+            vol, autolabel=True, center='centroid_voxel', center_per_label=True, spacing=spacing,
+        )
+        r_ref_per = minkowski_tensors_from_label_image(
+            vol, autolabel=False, center='centroid_voxel', center_per_label=True, spacing=spacing,
+        )
+        assert set(r_auto_per.keys()) == {1, 2}
+        # Match autolabel=False per-label results by volume
+        auto_by_vol = sorted(r_auto_per.values(), key=lambda d: d['w000'])
+        ref_by_vol = sorted(r_ref_per.values(), key=lambda d: d['w000'])
+        for a, r in zip(auto_by_vol, ref_by_vol):
+            for name in ('w010', 'w110', 'w210', 'w310'):
+                np.testing.assert_allclose(a[name], [0.0, 0.0, 0.0], atol=0.5)
+                np.testing.assert_allclose(a[name], r[name], atol=1e-6)
+            np.testing.assert_allclose(a['w020'], r['w020'], rtol=1e-6, atol=1e-6)
+
+        # Global scope leaves large opposing w010 vectors relative to combined voxel centroid
+        # and matches autolabel=False with center_per_label=False.
+        r_auto_glob = minkowski_tensors_from_label_image(
+            vol, autolabel=True, center='centroid_voxel', center_per_label=False, spacing=spacing,
+        )
+        r_ref_glob = minkowski_tensors_from_label_image(
+            vol, autolabel=False, center='centroid_voxel', center_per_label=False, spacing=spacing,
+        )
+        auto_glob_by_vol = sorted(r_auto_glob.values(), key=lambda d: d['w000'])
+        ref_glob_by_vol = sorted(r_ref_glob.values(), key=lambda d: d['w000'])
+        assert np.linalg.norm(auto_glob_by_vol[0]['w010']) > 100.0
+        assert np.linalg.norm(auto_glob_by_vol[1]['w010']) > 100.0
+        assert np.dot(auto_glob_by_vol[0]['w010'], auto_glob_by_vol[1]['w010']) < 0.0
+        for a, r in zip(auto_glob_by_vol, ref_glob_by_vol):
+            np.testing.assert_allclose(a['w010'], r['w010'], rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(a['w020'], r['w020'], rtol=1e-6, atol=1e-6)
+
+    @pytest.mark.skipif(not _has_skimage, reason='scikit-image not installed')
+    def test_autolabel_centroid_voxel_sparse_canvas_and_corner_touching(self):
+        """Per-label centroid_voxel works in a sparse canvas and for corner-touching blobs."""
+        # Sparse canvas
+        big = np.zeros((100, 100, 100), dtype=np.int32)
+        big[10:16, 10:16, 10:16] = 1
+        big[70:78, 70:78, 70:78] = 1
+        r_big = minkowski_tensors_from_label_image(
+            big, autolabel=True, center='centroid_voxel', center_per_label=True,
+        )
+        assert set(r_big.keys()) == {1, 2}
+        for comp in (1, 2):
+            for name in ('w010', 'w110', 'w210', 'w310'):
+                np.testing.assert_allclose(r_big[comp][name], [0.0, 0.0, 0.0], atol=0.5)
+
+        # Corner-touching blobs (6-disconnected, 26-connected)
+        corner = np.zeros((20, 20, 20), dtype=np.int32)
+        corner[2:6, 2:6, 2:6] = 1
+        corner[6:12, 6:12, 6:12] = 1
+        r_corner = minkowski_tensors_from_label_image(
+            corner, autolabel=True, center='centroid_voxel', center_per_label=True,
+        )
+        assert len(r_corner) == 2
+        for comp_res in r_corner.values():
+            for name in ('w010', 'w110', 'w210', 'w310'):
+                np.testing.assert_allclose(comp_res[name], [0.0, 0.0, 0.0], atol=0.5)
+
+    def test_per_label_centroid_mesh_preserves_shared_boundaries(self):
+        """Per-label centroid_mesh must not detach shared boundaries or warn falsely."""
+        import warnings
+
+        verts, faces = _box_mesh(2.0, 3.0, 4.0)
+        verts = verts + np.array([5.0, 3.0, 2.0])
+        labels = np.array([0] * 6 + [1] * 6, dtype=np.int64)
+        full = minkowski_tensors(verts, faces, center='centroid_mesh')
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = minkowski_tensors(
+                verts, faces, labels=labels, center='centroid_mesh', center_per_label=True,
+            )
+
+        assert not any("open surface" in str(w.message).lower() for w in caught)
+        for lab in (0, 1):
+            assert np.isfinite(res[lab]['w000'])
+            assert np.all(np.isfinite(res[lab]['w010']))
+            assert np.all(np.isfinite(res[lab]['w020']))
+        assert res[0]['w200'] + res[1]['w200'] == pytest.approx(full['w200'], rel=1e-10)
+        assert res[0]['w300'] + res[1]['w300'] == pytest.approx(full['w300'], rel=1e-10)
+
+        # Two disconnected shifted boxes: each centered independently
+        vA, fA = _box_mesh(2.0, 3.0, 4.0)
+        vB, fB = _box_mesh(1.0, 2.0, 3.0)
+        vA = vA + np.array([10.0, -5.0, 3.0])
+        vB = vB + np.array([-8.0, 12.0, -4.0])
+        v2 = np.vstack([vA, vB])
+        f2 = np.vstack([fA, fB + len(vA)])
+        l2 = np.array([1] * len(fA) + [2] * len(fB), dtype=np.int64)
+        r2 = minkowski_tensors(v2, f2, labels=l2, center='centroid_mesh', center_per_label=True)
+        assert r2[1]['w000'] == pytest.approx(24.0, rel=1e-10)
+        assert r2[2]['w000'] == pytest.approx(6.0, rel=1e-10)
+        for lab in (1, 2):
+            for name in ('w010', 'w110', 'w210', 'w310'):
+                np.testing.assert_allclose(r2[lab][name], [0.0, 0.0, 0.0], atol=1e-10)
+
+        # Mixed closed (label 1) and genuinely open (label 2): warns on [2], not [0]
+        f_open = fB[:-1]
+        v_mix = np.vstack([vA, vB])
+        f_mix = np.vstack([fA, f_open + len(vA)])
+        l_mix = np.array([1] * len(fA) + [2] * len(f_open), dtype=np.int64)
+        with warnings.catch_warnings(record=True) as caught_mix:
+            warnings.simplefilter("always")
+            r_mix = minkowski_tensors(
+                v_mix, f_mix, labels=l_mix, center='centroid_mesh', center_per_label=True,
+            )
+        open_msgs = [str(w.message) for w in caught_mix if "open surface" in str(w.message).lower()]
+        assert len(open_msgs) == 1
+        assert "[2]" in open_msgs[0]
+        assert "[0]" not in open_msgs[0]
+        assert np.isfinite(r_mix[1]['w000'])
+        assert np.all(np.isfinite(r_mix[1]['w010']))
+        assert np.all(np.isfinite(r_mix[1]['w020']))
+        assert np.isnan(r_mix[2]['w000'])
+        assert np.all(np.isnan(r_mix[2]['w010']))
+        assert np.all(np.isnan(r_mix[2]['w020']))
+
+    def test_labels_validation(self):
+        """Mismatched length, 2D labels, and invalid string labels raise ValueError."""
+        from pykarambola.triangulation import Triangulation
+
+        verts, faces = _box_mesh(2.0, 3.0, 4.0)
+        bad_labels = [
+            np.zeros(len(faces) - 1, dtype=np.int64),
+            np.zeros(len(faces) + 1, dtype=np.int64),
+            np.zeros((len(faces), 1), dtype=np.int64),
+        ]
+        for center in (None, 'centroid_mesh'):
+            for lbl in bad_labels:
+                with pytest.raises(ValueError, match="labels must be a 1D array"):
+                    minkowski_tensors(verts, faces, labels=lbl, center=center)
+            with pytest.raises(ValueError, match="Unknown labels value"):
+                minkowski_tensors(verts, faces, labels='invalid', center=center)
+
+        for lbl in bad_labels:
+            with pytest.raises(ValueError, match="labels must be a 1D array"):
+                Triangulation.from_arrays(verts, faces, labels=lbl)
+
+    def test_w104_eigvals_consistency(self):
+        """w104_eigvals respects compute_eigensystems, guards NaN/Inf, and sorts by |λ|."""
+        from unittest.mock import patch
+        from pykarambola.results import MinkValResult
+        from pykarambola.tensor import SymmetricRank4Tensor
+
+        verts, faces = _box_mesh(2.0, 3.0, 4.0)
+
+        res_no_eig = minkowski_tensors(verts, faces, compute=['w104'], compute_eigensystems=False)
+        assert 'w104' in res_no_eig
+        assert 'w104_eigvals' not in res_no_eig
+
+        res_eig = minkowski_tensors(verts, faces, compute=['w104'], compute_eigensystems=True)
+        assert res_eig['w104_eigvals'].shape == (6,)
+        abs_eigs = np.abs(res_eig['w104_eigvals'])
+        assert np.all(abs_eigs[:-1] <= abs_eigs[1:])
+
+        # Mixed-sign eigenvalues sorted by ascending magnitude
+        t_mixed = SymmetricRank4Tensor()
+        diag_vals = [-5.0, 3.0, -1.0, 4.0, -0.5, 2.0]
+        for i, v in enumerate(diag_vals):
+            t_mixed[i, i] = v
+        with patch('pykarambola.api.calculate_w104', return_value={0: MinkValResult(result=t_mixed)}):
+            res_mixed = minkowski_tensors(verts, faces, compute=['w104'])
+        np.testing.assert_allclose(
+            res_mixed['w104_eigvals'], [-0.5, -1.0, 2.0, 3.0, 4.0, -5.0],
+        )
+
+        # Non-finite (NaN / Inf) w104 returns all-NaN without crashing
+        for bad_val in (float('nan'), float('inf')):
+            t_bad = SymmetricRank4Tensor()
+            t_bad[0, 0] = bad_val
+            with patch('pykarambola.api.calculate_w104', return_value={0: MinkValResult(result=t_bad)}):
+                res_bad = minkowski_tensors(verts, faces, compute=['w104'])
+            assert res_bad['w104_eigvals'].shape == (6,)
+            assert np.all(np.isnan(res_bad['w104_eigvals']))
+
+    @pytest.mark.skipif(not _has_skimage, reason='scikit-image not installed')
+    def test_return_count_hollow_shell_matches_surface_components(self):
+        """return_count counts surface components for both autolabel=False and autolabel=True."""
+        vol = np.zeros((21, 21, 21), dtype=np.int32)
+        vol[3:18, 3:18, 3:18] = 1
+        vol[7:14, 7:14, 7:14] = 0  # enclosed cavity -> 2 closed surface shells, 1 voxel component
+
+        _, n_default = minkowski_tensors_from_label_image(vol, autolabel=False, return_count=True)
+        _, n_auto = minkowski_tensors_from_label_image(vol, autolabel=True, return_count=True)
+        assert n_default == 2
+        assert n_auto == 2
+
+    @pytest.mark.skipif(not _has_skimage, reason='scikit-image not installed')
+    def test_failed_label_marching_cubes_called_once_and_excluded_from_count(self):
+        """Failed label in global centroid_mesh pass is not retried or counted."""
+        import warnings
+        from unittest.mock import patch
+        from skimage.measure import marching_cubes as real_mc
+
+        vol = np.zeros((24, 24, 24), dtype=np.int32)
+        vol[2:8, 2:8, 2:8] = 1
+        vol[14:20, 14:20, 14:20] = 2
+
+        calls = []
+
+        def flaky_mc(volume, *args, **kwargs):
+            # Label 1 has smaller shape or call order; fail on first call for label 2
+            idx = len(calls)
+            calls.append(volume.shape)
+            if idx == 1:
+                raise ValueError("synthetic failure for label 2")
+            return real_mc(volume, *args, **kwargs)
+
+        with patch('skimage.measure.marching_cubes', side_effect=flaky_mc):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                results, n_obj, meshes = minkowski_tensors_from_label_image(
+                    vol, center='centroid_mesh', center_per_label=False,
+                    return_count=True, return_meshes=True,
+                )
+
+        assert len(calls) == 2  # once per label, no retry for failed label 2
+        mc_warnings = [str(w.message) for w in caught if "marching_cubes failed" in str(w.message)]
+        assert len(mc_warnings) == 1
+        assert "label 2" in mc_warnings[0]
+        assert set(results.keys()) == {1}
+        assert set(meshes.keys()) == {1}
+        assert n_obj == 1
+
+    def test_dead_helper_removed_and_package_all(self):
+        """_build_label_dict is removed and pykarambola.__all__ exports public symbols cleanly."""
+        import pykarambola as pk
+        import pykarambola.api as pk_api
+
+        assert not hasattr(pk_api, '_build_label_dict')
+        assert hasattr(pk, '__all__')
+        assert len(pk.__all__) > 0
+        for name in pk.__all__:
+            assert hasattr(pk, name), f"{name} listed in __all__ but missing from pykarambola"
+        assert 'version' not in pk.__all__
+        assert 'PackageNotFoundError' not in pk.__all__
+
 
 
