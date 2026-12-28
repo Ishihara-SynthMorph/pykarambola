@@ -37,3 +37,4 @@ from .api import (
     minkowski_tensors_from_scalar_field,
     combine_label_meshes,
 )
+from .invariants import compute_invariants, decompose_all, filter_by_degree
