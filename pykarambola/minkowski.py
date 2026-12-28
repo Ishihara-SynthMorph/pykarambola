@@ -62,18 +62,36 @@ def get_ref_vec(label, w_scalar, w_vector, eps=1e-12, denominator_name=None):
     return w_vector[label].result / s
 
 
+def _build_ref_arr(unique_labels, ref_vecs):
+    """Build a (L, 3) float64 reference-vector array aligned with unique_labels."""
+    ref_arr = np.zeros((len(unique_labels), 3), dtype=np.float64)
+    for idx, lab in enumerate(unique_labels):
+        lab_int = int(lab)
+        if lab_int in ref_vecs:
+            ref_arr[idx] = np.asarray(ref_vecs[lab_int], dtype=np.float64)
+    return ref_arr
+
+
 # ============================================================================
 # Scalar functionals
 # ============================================================================
 
-def calculate_w000(surface):
+def calculate_w000(surface, ref_vecs=None):
     """Volume via divergence theorem: (1/3) * sum(com . normal * area)."""
     if len(surface._faces) == 0:
         return {}
-    com_dot_n = np.sum(surface._coms * surface._normals, axis=1)  # (F,)
+    unique_labels, inv = np.unique(surface._labels, return_inverse=True)
+    if ref_vecs is not None:
+        ref_per_face = _build_ref_arr(unique_labels, ref_vecs)[inv]
+        c1 = surface._verts[surface._faces[:, 0]] - ref_per_face
+        c2 = surface._verts[surface._faces[:, 1]] - ref_per_face
+        c3 = surface._verts[surface._faces[:, 2]] - ref_per_face
+        coms = (c1 + c2 + c3) / 3.0
+    else:
+        coms = surface._coms
+    com_dot_n = np.sum(coms * surface._normals, axis=1)  # (F,)
     vals = com_dot_n * surface._areas / 3.0  # (F,)
 
-    unique_labels, inv = np.unique(surface._labels, return_inverse=True)
     sums = np.bincount(inv, weights=vals, minlength=len(unique_labels))
 
     results = {}
@@ -163,13 +181,19 @@ def calculate_w300(surface):
 # Vector functionals
 # ============================================================================
 
-def calculate_w010(surface):
+def calculate_w010(surface, ref_vecs=None):
     """Volume integral of position (first moment)."""
     if len(surface._faces) == 0:
         return {}
+    unique_labels, inv = np.unique(surface._labels, return_inverse=True)
     c1 = surface._verts[surface._faces[:, 0]]  # (F, 3)
     c2 = surface._verts[surface._faces[:, 1]]
     c3 = surface._verts[surface._faces[:, 2]]
+    if ref_vecs is not None:
+        ref_per_face = _build_ref_arr(unique_labels, ref_vecs)[inv]
+        c1 = c1 - ref_per_face
+        c2 = c2 - ref_per_face
+        c3 = c3 - ref_per_face
     v = c2 - c1
     w = c3 - c1
     cross_vw = np.cross(v, w)  # (F, 3)
@@ -186,7 +210,6 @@ def calculate_w010(surface):
         vf = cross_vw[:, ip1]
         result_vals[:, i] = vf * part1 / 24.0
 
-    unique_labels, inv = np.unique(surface._labels, return_inverse=True)
     L = len(unique_labels)
     vec_sums = np.empty((L, 3), dtype=np.float64)
     for d in range(3):
@@ -200,13 +223,21 @@ def calculate_w010(surface):
     return results
 
 
-def calculate_w110(surface):
+def calculate_w110(surface, ref_vecs=None):
     """Surface-weighted position: (1/3) * sum(com * area)."""
     if len(surface._faces) == 0:
         return {}
-    vals = surface._coms * (surface._areas[:, None] / 3.0)  # (F, 3)
-
     unique_labels, inv = np.unique(surface._labels, return_inverse=True)
+    if ref_vecs is not None:
+        ref_per_face = _build_ref_arr(unique_labels, ref_vecs)[inv]
+        c1 = surface._verts[surface._faces[:, 0]] - ref_per_face
+        c2 = surface._verts[surface._faces[:, 1]] - ref_per_face
+        c3 = surface._verts[surface._faces[:, 2]] - ref_per_face
+        coms = (c1 + c2 + c3) / 3.0
+    else:
+        coms = surface._coms
+    vals = coms * (surface._areas[:, None] / 3.0)  # (F, 3)
+
     L = len(unique_labels)
     vec_sums = np.empty((L, 3), dtype=np.float64)
     for d in range(3):
@@ -220,11 +251,13 @@ def calculate_w110(surface):
     return results
 
 
-def calculate_w210(surface):
+def calculate_w210(surface, ref_vecs=None):
     """Curvature-weighted position via dihedral angles."""
     F = surface.n_triangles()
     if F == 0:
         return {}
+    unique_labels, inv = np.unique(surface._labels, return_inverse=True)
+    ref_per_face = _build_ref_arr(unique_labels, ref_vecs)[inv] if ref_vecs is not None else None
     # For each edge j of each triangle: alpha * edge_length * (v_j + v_{j+1}) / 24
     result_vals = np.zeros((F, 3), dtype=np.float64)
 
@@ -232,12 +265,14 @@ def calculate_w210(surface):
         j1 = (j + 1) % 3
         e_c1 = surface._verts[surface._faces[:, j]]   # (F, 3)
         e_c2 = surface._verts[surface._faces[:, j1]]   # (F, 3)
+        if ref_per_face is not None:
+            e_c1 = e_c1 - ref_per_face
+            e_c2 = e_c2 - ref_per_face
         alpha = surface._dihedral_angles[:, j]          # (F,)
         e_len = surface._edge_lengths[:, j]             # (F,)
         coeff = alpha * e_len / 24.0                    # (F,)
         result_vals += coeff[:, None] * (e_c1 + e_c2)
 
-    unique_labels, inv = np.unique(surface._labels, return_inverse=True)
     L = len(unique_labels)
     vec_sums = np.empty((L, 3), dtype=np.float64)
     for d in range(3):
@@ -251,7 +286,7 @@ def calculate_w210(surface):
     return results
 
 
-def calculate_w310(surface):
+def calculate_w310(surface, ref_vecs=None):
     """Gaussian curvature-weighted position via angle deficit."""
     F = surface.n_triangles()
     if F == 0:
@@ -263,6 +298,8 @@ def calculate_w310(surface):
             stacklevel=2,
         )
 
+    unique_labels, inv = np.unique(surface._labels, return_inverse=True)
+    ref_per_face = _build_ref_arr(unique_labels, ref_vecs)[inv] if ref_vecs is not None else None
     result_vals = np.zeros((F, 3), dtype=np.float64)
 
     for j in range(3):
@@ -270,6 +307,8 @@ def calculate_w310(surface):
         angle = surface._vertex_angles[:, j]
         angle_sum = surface._vertex_angle_sums[vert_idx]
         pos = surface._verts[vert_idx]  # (F, 3)
+        if ref_per_face is not None:
+            pos = pos - ref_per_face
         safe_angle_sum = np.where(angle_sum > 0, angle_sum, 1.0)
         w310_part = np.where(
             angle_sum > 0,
@@ -278,7 +317,6 @@ def calculate_w310(surface):
         )
         result_vals += w310_part[:, None] * pos
 
-    unique_labels, inv = np.unique(surface._labels, return_inverse=True)
     L = len(unique_labels)
     vec_sums = np.empty((L, 3), dtype=np.float64)
     for d in range(3):
@@ -300,7 +338,7 @@ def calculate_w310(surface):
 _SYM_PAIRS = [(i, j) for i in range(3) for j in range(i + 1)]
 
 
-def calculate_w020(surface, w000=None, w010=None):
+def calculate_w020(surface, w000=None, w010=None, ref_vecs=None):
     """Second moment (inertia) tensor."""
     if len(surface._faces) == 0:
         return {}
@@ -308,11 +346,14 @@ def calculate_w020(surface, w000=None, w010=None):
     L = len(unique_labels)
 
     # Compute ref_vecs per label in sorted label order
-    ref_arr = np.zeros((L, 3), dtype=np.float64)
-    for idx, lab in enumerate(unique_labels):
-        lab_int = int(lab)
-        if w000 and len(w000) > 0 and lab_int in w000:
-            ref_arr[idx] = get_ref_vec(lab_int, w000, w010, denominator_name='w000')
+    if ref_vecs is not None:
+        ref_arr = _build_ref_arr(unique_labels, ref_vecs)
+    else:
+        ref_arr = np.zeros((L, 3), dtype=np.float64)
+        for idx, lab in enumerate(unique_labels):
+            lab_int = int(lab)
+            if w000 and len(w000) > 0 and lab_int in w000:
+                ref_arr[idx] = get_ref_vec(lab_int, w000, w010, denominator_name='w000')
 
     ref_per_face = ref_arr[inv]  # (F, 3)
     c1 = surface._verts[surface._faces[:, 0]] - ref_per_face  # (F, 3)
@@ -389,18 +430,21 @@ def calculate_w020(surface, w000=None, w010=None):
     return results
 
 
-def calculate_w120(surface, w100=None, w110=None):
+def calculate_w120(surface, w100=None, w110=None, ref_vecs=None):
     """Surface-weighted tensor product."""
     if len(surface._faces) == 0:
         return {}
     unique_labels, inv = np.unique(surface._labels, return_inverse=True)
     L = len(unique_labels)
 
-    ref_arr = np.zeros((L, 3), dtype=np.float64)
-    for idx, lab in enumerate(unique_labels):
-        lab_int = int(lab)
-        if w100 and len(w100) > 0 and lab_int in w100:
-            ref_arr[idx] = get_ref_vec(lab_int, w100, w110, denominator_name='w100')
+    if ref_vecs is not None:
+        ref_arr = _build_ref_arr(unique_labels, ref_vecs)
+    else:
+        ref_arr = np.zeros((L, 3), dtype=np.float64)
+        for idx, lab in enumerate(unique_labels):
+            lab_int = int(lab)
+            if w100 and len(w100) > 0 and lab_int in w100:
+                ref_arr[idx] = get_ref_vec(lab_int, w100, w110, denominator_name='w100')
 
     ref_per_face = ref_arr[inv]
     c1 = surface._verts[surface._faces[:, 0]] - ref_per_face
@@ -425,18 +469,21 @@ def calculate_w120(surface, w100=None, w110=None):
     return results
 
 
-def calculate_w220(surface, w200=None, w210=None):
+def calculate_w220(surface, w200=None, w210=None, ref_vecs=None):
     """Curvature-weighted tensor product via dihedral angles."""
     if len(surface._faces) == 0:
         return {}
     unique_labels, inv = np.unique(surface._labels, return_inverse=True)
     L = len(unique_labels)
 
-    ref_arr = np.zeros((L, 3), dtype=np.float64)
-    for idx, lab in enumerate(unique_labels):
-        lab_int = int(lab)
-        if w200 and len(w200) > 0 and lab_int in w200:
-            ref_arr[idx] = get_ref_vec(lab_int, w200, w210, denominator_name='w200')
+    if ref_vecs is not None:
+        ref_arr = _build_ref_arr(unique_labels, ref_vecs)
+    else:
+        ref_arr = np.zeros((L, 3), dtype=np.float64)
+        for idx, lab in enumerate(unique_labels):
+            lab_int = int(lab)
+            if w200 and len(w200) > 0 and lab_int in w200:
+                ref_arr[idx] = get_ref_vec(lab_int, w200, w210, denominator_name='w200')
 
     ref_per_face = ref_arr[inv]
     sums = np.zeros((len(_SYM_PAIRS), L), dtype=np.float64)
@@ -466,7 +513,7 @@ def calculate_w220(surface, w200=None, w210=None):
     return results
 
 
-def calculate_w320(surface, w300=None, w310=None):
+def calculate_w320(surface, w300=None, w310=None, ref_vecs=None):
     """Gaussian curvature-weighted tensor product via angle deficit."""
     if len(surface._faces) == 0:
         return {}
@@ -480,11 +527,14 @@ def calculate_w320(surface, w300=None, w310=None):
     unique_labels, inv = np.unique(surface._labels, return_inverse=True)
     L = len(unique_labels)
 
-    ref_arr = np.zeros((L, 3), dtype=np.float64)
-    for idx, lab in enumerate(unique_labels):
-        lab_int = int(lab)
-        if w300 and len(w300) > 0 and lab_int in w300:
-            ref_arr[idx] = get_ref_vec(lab_int, w300, w310, denominator_name='w300')
+    if ref_vecs is not None:
+        ref_arr = _build_ref_arr(unique_labels, ref_vecs)
+    else:
+        ref_arr = np.zeros((L, 3), dtype=np.float64)
+        for idx, lab in enumerate(unique_labels):
+            lab_int = int(lab)
+            if w300 and len(w300) > 0 and lab_int in w300:
+                ref_arr[idx] = get_ref_vec(lab_int, w300, w310, denominator_name='w300')
 
     ref_per_face = ref_arr[inv]
     sums = np.zeros((len(_SYM_PAIRS), L), dtype=np.float64)

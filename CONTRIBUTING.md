@@ -55,7 +55,7 @@ pytest tests/
 pykarambola/
 ├── __main__.py       ← entry point for `python -m pykarambola`
 ├── _accel.pyx        ← Cython acceleration extension (compiled automatically when a C compiler is available)
-├── api.py            ← high-level public API (minkowski_tensors, minkowski_tensors_from_label_image)
+├── api.py            ← high-level public API (minkowski_tensors, minkowski_tensors_from_label_image, minkowski_tensors_from_scalar_field, combine_label_meshes)
 ├── minkowski.py      ← all calculate_w* compute functions
 ├── triangulation.py  ← Triangulation data structure and precomputed geometry
 ├── eigensystem.py    ← eigenvalue/vector decomposition for rank-2 tensors
